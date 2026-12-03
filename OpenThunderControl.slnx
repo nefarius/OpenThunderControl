@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OpenThunderControl.Core/OpenThunderControl.Core.csproj" />
+    <Project Path="src/OpenThunderControl/OpenThunderControl.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OpenThunderControl.Tests/OpenThunderControl.Tests.csproj" />
+  </Folder>
+</Solution>

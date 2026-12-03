@@ -1,0 +1,107 @@
+using OpenThunderControl.Models;
+using OpenThunderControl.Services;
+
+namespace OpenThunderControl.Tests;
+
+public sealed class FanControllerTests
+{
+    [Fact]
+    public void StatusReportsBothCoolers()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        StatusReport report = controller.Status();
+        GpuSummary gpu = Assert.Single(report.Gpus);
+        Assert.Equal("NVIDIA GeForce RTX 3090", gpu.Name);
+        Assert.Equal(52, gpu.TemperatureC);
+        Assert.Equal(2, gpu.Fans.Count);
+        Assert.All(gpu.Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.All(gpu.Fans, fan => Assert.True(fan.FanStopEnabled));
+    }
+
+    [Fact]
+    public void SetDutyClampsAgainstReportedRange()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(10));
+        Assert.Contains("range 30..100", ex.Message);
+        StatusReport forced = controller.SetDuty(10, force: true);
+        Assert.All(forced.Gpus[0].Fans, fan => Assert.Equal(10u, fan.DutyPercent));
+    }
+
+    [Fact]
+    public void SetDutyCanTargetOneCooler()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        StatusReport report = controller.SetDuty(60, coolerId: 2);
+        FanChannelState first = report.Gpus[0].Fans.Single(f => f.CoolerId == 1);
+        FanChannelState second = report.Gpus[0].Fans.Single(f => f.CoolerId == 2);
+        Assert.Equal(FanControlMode.Auto, first.Mode);
+        Assert.Equal(FanControlMode.Manual, second.Mode);
+        Assert.Equal(60u, second.DutyPercent);
+    }
+
+    [Fact]
+    public void UnknownCoolerThrows()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        Assert.Throws<NvApiException>(() => controller.SetDuty(50, coolerId: 9));
+    }
+
+    [Fact]
+    public void AutoRestoresHardwareCurve()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        _ = controller.SetDuty(70);
+        StatusReport report = controller.SetAuto();
+        Assert.All(report.Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.All(report.Gpus[0].Fans, fan => Assert.Equal(0u, fan.DutyPercent));
+        Assert.All(report.Gpus[0].Fans, fan => Assert.Equal(0u, fan.TargetPercent));
+    }
+
+    [Fact]
+    public void FanStopTogglesArbiters()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        StatusReport off = controller.SetFanStop(false);
+        Assert.All(off.Gpus[0].Fans, fan => Assert.False(fan.FanStopEnabled));
+        StatusReport on = controller.SetFanStop(true, coolerId: 1);
+        Assert.Contains(on.Gpus[0].Fans, fan => fan.FanStopEnabled == true);
+    }
+
+    [Fact]
+    public void FanStopFailsWhenArbitersMissing()
+    {
+        FakeNvApiBackend backend = new();
+        backend.DisableArbiters();
+        using NvFanController controller = new(backend);
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetFanStop(false));
+        Assert.Contains("Fan Arbiters", ex.Message);
+    }
+
+    [Fact]
+    public void SessionRestoresSnapshot()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55);
+        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Manual, fan.Mode));
+        session.Restore();
+        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        session.Restore();
+    }
+
+    [Fact]
+    public void ApplyCurveDutyWritesOnlyOnChange()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        CurveConfig config = CurveConfig.Floor(35, 60, 80, 100, 0);
+        int first = controller.ApplyCurveDuty(config, 40, -1, gpuIndex: 0, coolerId: null);
+        Assert.Equal(35, first);
+        int calls = backend.SetControlCalls;
+        int second = controller.ApplyCurveDuty(config, 41, first, gpuIndex: 0, coolerId: null);
+        Assert.Equal(35, second);
+        Assert.Equal(calls, backend.SetControlCalls);
+    }
+}

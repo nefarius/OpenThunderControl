@@ -1,0 +1,6 @@
+LoadLibraryEx
+GetProcAddress
+FreeLibrary
+LOAD_LIBRARY_FLAGS
+SetConsoleCtrlHandler
+PHANDLER_ROUTINE
