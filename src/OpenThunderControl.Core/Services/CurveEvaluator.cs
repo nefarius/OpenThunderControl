@@ -8,6 +8,11 @@ public static class CurveEvaluator
     {
         ArgumentNullException.ThrowIfNull(config);
 
+        RequireFinite(config.RampStartC, nameof(config.RampStartC));
+        RequireFinite(config.RampEndC, nameof(config.RampEndC));
+        RequireFinite(config.HysteresisC, nameof(config.HysteresisC));
+        RequireFinite(config.EmergencyC, nameof(config.EmergencyC));
+
         if (config.MinDuty is < 0 or > 100)
         {
             throw new ArgumentOutOfRangeException(nameof(config), "MinDuty must be 0..100.");
@@ -44,6 +49,7 @@ public static class CurveEvaluator
             for (int i = 0; i < points.Count; i++)
             {
                 CurvePoint point = points[i];
+                RequireFinite(point.TemperatureC, "Curve point temperature");
                 if (point.DutyPercent is < 0 or > 100)
                 {
                     throw new ArgumentOutOfRangeException(nameof(config), "Curve point duty must be 0..100.");
@@ -138,36 +144,19 @@ public static class CurveEvaluator
         return points[^1].DutyPercent;
     }
 
+    private static void RequireFinite(double value, string name)
+    {
+        if (!double.IsFinite(value))
+        {
+            throw new ArgumentOutOfRangeException(nameof(CurveConfig), $"{name} must be a finite number.");
+        }
+    }
+
     private static double TemperatureForDuty(CurveConfig config, int duty)
     {
         if (config.Points is { Count: > 0 })
         {
-            IReadOnlyList<CurvePoint> points = config.Points;
-            if (duty <= points[0].DutyPercent)
-            {
-                return points[0].TemperatureC;
-            }
-
-            if (duty >= points[^1].DutyPercent)
-            {
-                return points[^1].TemperatureC;
-            }
-
-            for (int i = 1; i < points.Count; i++)
-            {
-                CurvePoint high = points[i];
-                CurvePoint low = points[i - 1];
-                if (duty > high.DutyPercent)
-                {
-                    continue;
-                }
-
-                int span = high.DutyPercent - low.DutyPercent;
-                double t = span == 0 ? 1 : (duty - low.DutyPercent) / (double)span;
-                return low.TemperatureC + (t * (high.TemperatureC - low.TemperatureC));
-            }
-
-            return points[^1].TemperatureC;
+            return TemperatureForDuty(config.Points, duty);
         }
 
         if (duty <= config.MinDuty)
@@ -182,5 +171,31 @@ public static class CurveEvaluator
 
         double ratio = (duty - config.MinDuty) / (double)(config.MaxDuty - config.MinDuty);
         return config.RampStartC + (ratio * (config.RampEndC - config.RampStartC));
+    }
+
+    private static double TemperatureForDuty(IReadOnlyList<CurvePoint> points, int duty)
+    {
+        for (int i = 1; i < points.Count; i++)
+        {
+            CurvePoint high = points[i];
+            CurvePoint low = points[i - 1];
+            int lo = Math.Min(low.DutyPercent, high.DutyPercent);
+            int hi = Math.Max(low.DutyPercent, high.DutyPercent);
+            if (duty < lo || duty > hi)
+            {
+                continue;
+            }
+
+            int span = high.DutyPercent - low.DutyPercent;
+            double t = span == 0 ? 1 : (duty - low.DutyPercent) / (double)span;
+            return low.TemperatureC + (t * (high.TemperatureC - low.TemperatureC));
+        }
+
+        if (Math.Abs(duty - points[0].DutyPercent) <= Math.Abs(duty - points[^1].DutyPercent))
+        {
+            return points[0].TemperatureC;
+        }
+
+        return points[^1].TemperatureC;
     }
 }

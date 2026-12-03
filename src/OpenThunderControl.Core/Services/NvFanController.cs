@@ -165,7 +165,12 @@ public sealed class NvFanController : IDisposable
         return Status(gpuIndex);
     }
 
-    public FanControlSession BeginSession(int? gpuIndex = null)
+    public IReadOnlyList<int> GetGpuIndexes(int? gpuIndex = null)
+    {
+        return SelectGpus(gpuIndex).Select(gpu => gpu.Index).ToArray();
+    }
+
+    public FanControlSession BeginSession(int? gpuIndex = null, uint? coolerId = null, bool restoreArbiters = false)
     {
         List<FanSnapshot> snapshots = [];
         foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
@@ -174,7 +179,9 @@ public sealed class NvFanController : IDisposable
                 gpu.Index,
                 gpu.Handle,
                 _backend.GetFanControl(gpu.Handle),
-                _backend.GetFanArbitersControl(gpu.Handle)));
+                restoreArbiters ? _backend.GetFanArbitersControl(gpu.Handle) : null,
+                coolerId,
+                restoreArbiters));
         }
 
         return new FanControlSession(_backend, snapshots);
@@ -264,13 +271,26 @@ internal sealed record FanSnapshot(
     int GpuIndex,
     nint Handle,
     IReadOnlyList<CoolerControlEntry> Control,
-    IReadOnlyList<ArbiterControlEntry>? Arbiters);
+    IReadOnlyList<ArbiterControlEntry>? Arbiters,
+    uint? CoolerId,
+    bool RestoreArbiters);
+
+public readonly record struct RestoreResult(
+    bool Attempted,
+    bool PreviousPolicy,
+    bool AutoFallback,
+    bool Failed,
+    string? Error)
+{
+    public static RestoreResult NotAttempted { get; } = new(false, false, false, false, null);
+}
 
 public sealed class FanControlSession : IDisposable
 {
     private readonly INvApiBackend _backend;
     private readonly IReadOnlyList<FanSnapshot> _snapshots;
     private int _restored;
+    private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
     internal FanControlSession(INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
     {
@@ -278,35 +298,46 @@ public sealed class FanControlSession : IDisposable
         _snapshots = snapshots;
     }
 
-    public void Restore()
+    public bool IsRestored => Volatile.Read(ref _restored) != 0;
+
+    public RestoreResult LastRestore => _lastRestore;
+
+    public RestoreResult Restore()
     {
         if (Interlocked.Exchange(ref _restored, 1) != 0)
         {
-            return;
+            return _lastRestore;
         }
+
+        bool previousOk = true;
+        bool autoFallback = false;
+        bool failed = false;
+        List<string> errors = [];
 
         foreach (FanSnapshot snapshot in _snapshots)
         {
+            IReadOnlyList<CoolerControlEntry> toWrite = MergeControl(snapshot);
             try
             {
-                _backend.SetFanControl(snapshot.Handle, snapshot.Control);
+                _backend.SetFanControl(snapshot.Handle, toWrite);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                previousOk = false;
                 try
                 {
-                    IReadOnlyList<CoolerControlEntry> auto = snapshot.Control
-                        .Select(e => e with { Mode = FanControlMode.Auto })
-                        .ToArray();
-                    _backend.SetFanControl(snapshot.Handle, auto);
+                    _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot.CoolerId));
+                    autoFallback = true;
                 }
-                catch (Exception)
+                catch (Exception fallbackEx)
                 {
-                    // Best-effort restore; the process may be exiting.
+                    failed = true;
+                    errors.Add(
+                        $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
                 }
             }
 
-            if (snapshot.Arbiters is null)
+            if (!snapshot.RestoreArbiters || snapshot.Arbiters is null)
             {
                 continue;
             }
@@ -315,15 +346,62 @@ public sealed class FanControlSession : IDisposable
             {
                 _backend.SetFanArbitersControl(snapshot.Handle, snapshot.Arbiters);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Best-effort restore.
+                failed = true;
+                errors.Add($"GPU {snapshot.GpuIndex} Fan Stop restore failed ({ex.Message}).");
             }
         }
+
+        _lastRestore = new RestoreResult(
+            Attempted: true,
+            PreviousPolicy: previousOk && !autoFallback && !failed,
+            AutoFallback: autoFallback && !failed,
+            Failed: failed,
+            Error: errors.Count == 0 ? null : string.Join(" ", errors));
+        return _lastRestore;
     }
 
     public void Dispose()
     {
-        Restore();
+        _ = Restore();
+    }
+
+    private IReadOnlyList<CoolerControlEntry> MergeControl(FanSnapshot snapshot)
+    {
+        IReadOnlyList<CoolerControlEntry> live;
+        try
+        {
+            live = _backend.GetFanControl(snapshot.Handle);
+        }
+        catch (Exception)
+        {
+            return snapshot.Control;
+        }
+
+        List<CoolerControlEntry> merged = [];
+        foreach (CoolerControlEntry entry in live)
+        {
+            if (snapshot.CoolerId is uint id && entry.CoolerId != id)
+            {
+                merged.Add(entry);
+                continue;
+            }
+
+            CoolerControlEntry? snap = snapshot.Control.FirstOrDefault(c => c.CoolerId == entry.CoolerId);
+            merged.Add(snap ?? entry);
+        }
+
+        return merged.Count > 0 ? merged : snapshot.Control;
+    }
+
+    private static IReadOnlyList<CoolerControlEntry> ToAuto(IReadOnlyList<CoolerControlEntry> entries, uint? coolerId)
+    {
+        return entries
+            .Select(entry =>
+                coolerId is uint id && entry.CoolerId != id
+                    ? entry
+                    : entry with { Mode = FanControlMode.Auto, Level = 0 })
+            .ToArray();
     }
 }

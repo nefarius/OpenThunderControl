@@ -43,7 +43,7 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public PciIdentifiers GetPciIds(nint gpu)
     {
-        return new PciIdentifiers(0x10DE2204, 0x1569F278, 0xA1, 0x2204);
+        return new PciIdentifiers(0x220410DE, 0x1569F278, 0xA1, 0x2204);
     }
 
     public int? GetGpuTemperatureC(nint gpu)

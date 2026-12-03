@@ -89,5 +89,50 @@ public sealed class CurveEvaluatorTests
             EmergencyC = 90,
             Points = [new CurvePoint(40, 200)]
         }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CurveEvaluator.Validate(new CurveConfig
+        {
+            RampStartC = double.NaN,
+            RampEndC = 80,
+            EmergencyC = 90
+        }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CurveEvaluator.Validate(new CurveConfig
+        {
+            RampStartC = 40,
+            RampEndC = 80,
+            EmergencyC = 90,
+            HysteresisC = double.PositiveInfinity
+        }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CurveEvaluator.Validate(new CurveConfig
+        {
+            RampStartC = 40,
+            RampEndC = 80,
+            EmergencyC = 90,
+            Points = [new CurvePoint(double.NegativeInfinity, 20)]
+        }));
+    }
+
+    [Fact]
+    public void HysteresisHandlesDecreasingDutyPoints()
+    {
+        CurveConfig config = new()
+        {
+            MinDuty = 0,
+            MaxDuty = 100,
+            RampStartC = 40,
+            RampEndC = 90,
+            EmergencyC = 100,
+            HysteresisC = 3,
+            Points =
+            [
+                new CurvePoint(40, 80),
+                new CurvePoint(70, 50),
+                new CurvePoint(90, 20)
+            ]
+        };
+
+        int first = CurveEvaluator.Evaluate(config, 55, -1);
+        Assert.Equal(65, first);
+        Assert.Equal(65, CurveEvaluator.Evaluate(config, 56, first));
+        Assert.NotEqual(65, CurveEvaluator.Evaluate(config, 62, first));
     }
 }

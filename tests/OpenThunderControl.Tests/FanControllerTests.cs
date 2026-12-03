@@ -12,6 +12,7 @@ public sealed class FanControllerTests
         StatusReport report = controller.Status();
         GpuSummary gpu = Assert.Single(report.Gpus);
         Assert.Equal("NVIDIA GeForce RTX 3090", gpu.Name);
+        Assert.Equal("10DE:2204", gpu.Pci.VendorDevice);
         Assert.Equal(52, gpu.TemperatureC);
         Assert.Equal(2, gpu.Fans.Count);
         Assert.All(gpu.Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
@@ -86,9 +87,32 @@ public sealed class FanControllerTests
         using FanControlSession session = controller.BeginSession();
         _ = controller.SetDuty(55);
         Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Manual, fan.Mode));
-        session.Restore();
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.PreviousPolicy);
         Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
-        session.Restore();
+        Assert.Equal(restored, session.Restore());
+    }
+
+    [Fact]
+    public void SessionRestoreKeepsUntargetedCoolerAndFanStop()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(coolerId: 2);
+        _ = controller.SetDuty(55, coolerId: 2);
+        _ = controller.SetDuty(70, coolerId: 1);
+        _ = controller.SetFanStop(false);
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.PreviousPolicy);
+
+        StatusReport report = controller.Status();
+        FanChannelState first = report.Gpus[0].Fans.Single(f => f.CoolerId == 1);
+        FanChannelState second = report.Gpus[0].Fans.Single(f => f.CoolerId == 2);
+        Assert.Equal(FanControlMode.Manual, first.Mode);
+        Assert.Equal(70u, first.DutyPercent);
+        Assert.Equal(FanControlMode.Auto, second.Mode);
+        Assert.All(report.Gpus[0].Fans, fan => Assert.False(fan.FanStopEnabled));
     }
 
     [Fact]

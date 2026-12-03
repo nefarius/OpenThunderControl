@@ -29,6 +29,11 @@ public static class ConsoleRestoreHook
     {
         Console.CancelKeyPress -= OnCancel;
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        if (OperatingSystem.IsWindowsVersionAtLeast(5, 1, 2600))
+        {
+            UnregisterWindows();
+        }
+
         s_restore = null;
     }
 
@@ -63,6 +68,18 @@ public static class ConsoleRestoreHook
         }
 
         s_windowsRegistered = true;
+    }
+
+    [SupportedOSPlatform("windows5.1.2600")]
+    private static unsafe void UnregisterWindows()
+    {
+        if (!s_windowsRegistered)
+        {
+            return;
+        }
+
+        _ = PInvoke.SetConsoleCtrlHandler(&WindowsHandler, false);
+        s_windowsRegistered = false;
     }
 
     [SupportedOSPlatform("windows5.1.2600")]

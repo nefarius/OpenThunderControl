@@ -57,7 +57,9 @@ otc fan-stop off
 otc floor --min 35 --ramp-start 60 --ramp-end 80
 ```
 
-`--hold` and `--duration` restore the previous control state (or `auto` if that snapshot fails) on timeout, Ctrl+C, window close, logoff, or shutdown.
+`--hold` and `--duration` restore is **best-effort**, not guaranteed. On timeout, Ctrl+C, or console close, `otc` tries to write the captured policy back and falls back to hardware `auto` if that snapshot write fails. Incomplete restore is reported on stderr and exits `1`.
+
+Windows does not deliver `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` to this console process; those control events are service-only. Logoff and shutdown therefore may terminate `otc` without a restore notification.
 
 ## Installation
 
@@ -93,7 +95,7 @@ Exit codes: `0` success, `64` usage error, `1` runtime/NVAPI error.
 
 ## Build instructions
 
-Prerequisites:
+Prerequisites for managed build and unit tests:
 
 - .NET 10 SDK (10.0.102 or later)
 - For live testing: Windows 10/11 x64 and an NVIDIA driver that ships `C:\Windows\System32\nvapi64.dll`
@@ -103,7 +105,15 @@ dotnet test tests/OpenThunderControl.Tests/OpenThunderControl.Tests.csproj -c Re
 dotnet build OpenThunderControl.slnx -c Release
 ```
 
-NativeAOT publish must run on Windows (see Installation). Self-contained framework-dependent publish from Linux is not used; `nvapi64.dll` is loaded from System32 at runtime and is never bundled.
+### NativeAOT publish prerequisites (Windows)
+
+`dotnet test` / `dotnet build` do not need a C++ toolchain. NativeAOT publish (`-p:PublishAot=true -r win-x64`) must run on Windows x64 and requires a native linker:
+
+- Visual Studio 2022 17.8 or later, Visual Studio 2026 18.0 or later, or the matching **Build Tools** SKU
+- Workload: **Desktop development with C++**, installed with all default components
+- Default components used for this project: MSVC v143 (VS 2022) or later x64/x86 build tools, and a Windows 10 SDK or Windows 11 SDK
+
+See Installation for the publish command. `nvapi64.dll` is loaded from System32 at runtime and is never bundled.
 
 ## Support policy
 

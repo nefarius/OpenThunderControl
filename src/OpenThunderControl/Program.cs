@@ -181,30 +181,58 @@ internal static class Program
 
     private static int RunLoop(NvFanController controller, CliOptions options, CurveConfig config)
     {
-        int gpuIndex = options.GpuIndex ?? 0;
+        IReadOnlyList<int> gpuIndexes = controller.GetGpuIndexes(options.GpuIndex);
         int intervalMs = Math.Max(500, (options.IntervalSeconds ?? 2) * 1000);
-        using FanControlSession session = controller.BeginSession(options.GpuIndex);
+        object fanGate = new();
+        using FanControlSession session = controller.BeginSession(options.GpuIndex, options.CoolerId);
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
-            session.Restore();
+            lock (fanGate)
+            {
+                _ = session.Restore();
+            }
+
             done.Set();
         });
 
-        int previous = -1;
+        int[] previous = Enumerable.Repeat(-1, gpuIndexes.Count).ToArray();
         Console.Error.WriteLine("Curve/floor active. Ctrl+C restores automatic fan control.");
+        int restoreExit = ExitOk;
         try
         {
             while (!done.Wait(0))
             {
-                int? temp = controller.ReadTemperatureC(gpuIndex);
-                if (temp is null)
+                lock (fanGate)
                 {
-                    throw new NvApiException("GPU temperature is not available; cannot run a temperature curve.");
+                    if (session.IsRestored)
+                    {
+                        break;
+                    }
+
+                    for (int i = 0; i < gpuIndexes.Count; i++)
+                    {
+                        int gpuIndex = gpuIndexes[i];
+                        int? temp = controller.ReadTemperatureC(gpuIndex);
+                        if (temp is null)
+                        {
+                            throw new NvApiException(
+                                $"GPU {gpuIndex} temperature is not available; cannot run a temperature curve.");
+                        }
+
+                        previous[i] = controller.ApplyCurveDuty(
+                            config,
+                            temp.Value,
+                            previous[i],
+                            gpuIndex,
+                            options.CoolerId);
+                        Console.Error.WriteLine(
+                            gpuIndexes.Count == 1
+                                ? $"{DateTime.Now:HH:mm:ss}  {temp} C -> {previous[i]}%"
+                                : $"{DateTime.Now:HH:mm:ss}  GPU {gpuIndex}  {temp} C -> {previous[i]}%");
+                    }
                 }
 
-                previous = controller.ApplyCurveDuty(config, temp.Value, previous, options.GpuIndex, options.CoolerId);
-                Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss}  {temp} C -> {previous}%");
                 if (done.Wait(intervalMs))
                 {
                     break;
@@ -213,24 +241,52 @@ internal static class Program
         }
         finally
         {
+            restoreExit = CompleteRestore(session, fanGate);
             ConsoleRestoreHook.Unregister();
-            session.Restore();
         }
 
-        return ExitOk;
+        return restoreExit;
     }
 
     private static int Hold(NvFanController controller, CliOptions options, Func<StatusReport> apply)
     {
-        using FanControlSession session = controller.BeginSession(options.GpuIndex);
+        object fanGate = new();
+        using FanControlSession session = controller.BeginSession(options.GpuIndex, options.CoolerId);
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
-            session.Restore();
+            lock (fanGate)
+            {
+                _ = session.Restore();
+            }
+
             done.Set();
         });
 
-        WriteReport(apply(), options);
+        bool wrote;
+        StatusReport? report = null;
+        lock (fanGate)
+        {
+            if (session.IsRestored)
+            {
+                wrote = false;
+            }
+            else
+            {
+                report = apply();
+                wrote = true;
+            }
+        }
+
+        if (wrote && report is not null)
+        {
+            WriteReport(report, options);
+        }
+        else
+        {
+            Console.Error.WriteLine("Fan restore already ran; skipped the requested duty write.");
+        }
+
         if (options.DurationSeconds is int seconds)
         {
             Console.Error.WriteLine($"Holding for {seconds}s. Ctrl+C restores the previous fan policy.");
@@ -242,9 +298,32 @@ internal static class Program
             done.Wait();
         }
 
+        int restoreExit = CompleteRestore(session, fanGate);
         ConsoleRestoreHook.Unregister();
-        session.Restore();
         WriteReport(controller.Status(options.GpuIndex), options);
+        return restoreExit;
+    }
+
+    private static int CompleteRestore(FanControlSession session, object fanGate)
+    {
+        RestoreResult result;
+        lock (fanGate)
+        {
+            result = session.Restore();
+        }
+
+        if (result.Failed)
+        {
+            Console.Error.WriteLine(
+                result.Error is string error ? $"Fan restore failed: {error}" : "Fan restore failed.");
+            return ExitRuntime;
+        }
+
+        if (result.AutoFallback)
+        {
+            Console.Error.WriteLine("Previous fan policy restore failed; fell back to automatic control.");
+        }
+
         return ExitOk;
     }
 
@@ -379,7 +458,7 @@ internal static class Program
               otc floor --min <pct> [--ramp-start C] [--ramp-end C] [--max pct] [--hysteresis C] [--interval sec] [--gpu n] [--fan id|all]
               otc curve --config <path.json> [--interval sec] [--gpu n] [--fan id|all]
 
-            --hold / --duration restore the previous fan policy on timeout, Ctrl+C, or console close.
+            --hold / --duration best-effort restore the previous fan policy on timeout, Ctrl+C, or console close.
             """);
     }
 
