@@ -5,64 +5,101 @@ namespace OpenThunderControl.Tests;
 
 internal sealed class FakeNvApiBackend : INvApiBackend
 {
-    private readonly nint _gpu = 1;
-    private List<CoolerInfoEntry> _info =
-    [
-        new CoolerInfoEntry(1, 3000),
-        new CoolerInfoEntry(2, 3000)
-    ];
-    private List<CoolerStatusEntry> _status =
-    [
-        new CoolerStatusEntry(1, 0, 30, 100, 0),
-        new CoolerStatusEntry(2, 0, 30, 100, 0)
-    ];
-    private List<CoolerControlEntry> _control =
-    [
-        new CoolerControlEntry(1, 0, FanControlMode.Auto),
-        new CoolerControlEntry(2, 0, FanControlMode.Auto)
-    ];
-    private List<ArbiterControlEntry>? _arbiters =
-    [
-        new ArbiterControlEntry(1, true),
-        new ArbiterControlEntry(2, true)
-    ];
+    private sealed class GpuState
+    {
+        public List<CoolerInfoEntry> Info =
+        [
+            new CoolerInfoEntry(1, 3000),
+            new CoolerInfoEntry(2, 3000)
+        ];
 
-    public int TemperatureC { get; set; } = 52;
+        public List<CoolerStatusEntry> Status =
+        [
+            new CoolerStatusEntry(1, 0, 30, 100, 0),
+            new CoolerStatusEntry(2, 0, 30, 100, 0)
+        ];
+
+        public List<CoolerControlEntry> Control =
+        [
+            new CoolerControlEntry(1, 0, FanControlMode.Auto),
+            new CoolerControlEntry(2, 0, FanControlMode.Auto)
+        ];
+
+        public List<ArbiterControlEntry>? Arbiters =
+        [
+            new ArbiterControlEntry(1, true),
+            new ArbiterControlEntry(2, true)
+        ];
+
+        public int TemperatureC { get; set; } = 52;
+    }
+
+    private readonly List<GpuHandleInfo> _enumerated = [new GpuHandleInfo(0, 1)];
+    private readonly Dictionary<nint, GpuState> _gpus = new() { [1] = new GpuState() };
+
+    public int TemperatureC
+    {
+        get => Primary.TemperatureC;
+        set => Primary.TemperatureC = value;
+    }
 
     public int SetControlCalls { get; private set; }
 
     public bool FailGetFanControl { get; set; }
 
-    public IReadOnlyList<ArbiterControlEntry>? Arbiters => _arbiters;
+    public IReadOnlyList<ArbiterControlEntry>? Arbiters => Primary.Arbiters;
+
+    public void AddGpu(int index, bool withCoolers = true)
+    {
+        if (_enumerated.Any(gpu => gpu.Index == index))
+        {
+            throw new InvalidOperationException($"GPU index {index} already exists.");
+        }
+
+        nint handle = _gpus.Keys.Max() + 1;
+        GpuState state = new();
+        if (!withCoolers)
+        {
+            state.Info = [];
+            state.Status = [];
+            state.Control = [];
+            state.Arbiters = [];
+        }
+
+        _enumerated.Add(new GpuHandleInfo(index, handle));
+        _gpus[handle] = state;
+    }
 
     public IReadOnlyList<GpuHandleInfo> EnumerateGpus()
     {
-        return [new GpuHandleInfo(0, _gpu)];
+        return _enumerated;
     }
 
     public string GetFullName(nint gpu)
     {
+        _ = Gpu(gpu);
         return "NVIDIA GeForce RTX 3090";
     }
 
     public PciIdentifiers GetPciIds(nint gpu)
     {
+        _ = Gpu(gpu);
         return new PciIdentifiers(0x220410DE, 0x1569F278, 0xA1, 0x2204);
     }
 
     public int? GetGpuTemperatureC(nint gpu)
     {
-        return TemperatureC;
+        return Gpu(gpu).TemperatureC;
     }
 
     public IReadOnlyList<CoolerInfoEntry> GetFanInfo(nint gpu)
     {
-        return _info;
+        return Gpu(gpu).Info;
     }
 
     public IReadOnlyList<CoolerStatusEntry> GetFanStatus(nint gpu)
     {
-        return _status;
+        return Gpu(gpu).Status;
     }
 
     public IReadOnlyList<CoolerControlEntry> GetFanControl(nint gpu)
@@ -72,16 +109,17 @@ internal sealed class FakeNvApiBackend : INvApiBackend
             throw new NvApiException("GetFanControl failed.");
         }
 
-        return _control;
+        return Gpu(gpu).Control;
     }
 
     public void SetFanControl(nint gpu, IReadOnlyList<CoolerControlEntry> entries)
     {
         SetControlCalls++;
-        _control = entries.ToList();
-        _status = _status.Select(status =>
+        GpuState state = Gpu(gpu);
+        state.Control = entries.ToList();
+        state.Status = state.Status.Select(status =>
         {
-            CoolerControlEntry? match = _control.FirstOrDefault(c => c.CoolerId == status.CoolerId);
+            CoolerControlEntry? match = state.Control.FirstOrDefault(c => c.CoolerId == status.CoolerId);
             if (match is null)
             {
                 return status;
@@ -95,20 +133,32 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public IReadOnlyList<ArbiterControlEntry>? GetFanArbitersControl(nint gpu)
     {
-        return _arbiters;
+        return Gpu(gpu).Arbiters;
     }
 
     public void SetFanArbitersControl(nint gpu, IReadOnlyList<ArbiterControlEntry> entries)
     {
-        _arbiters = entries.ToList();
+        Gpu(gpu).Arbiters = entries.ToList();
     }
 
     public void DisableArbiters()
     {
-        _arbiters = null;
+        Primary.Arbiters = null;
     }
 
     public void Dispose()
     {
+    }
+
+    private GpuState Primary => _gpus[1];
+
+    private GpuState Gpu(nint gpu)
+    {
+        if (!_gpus.TryGetValue(gpu, out GpuState? state))
+        {
+            throw new NvApiException($"Unknown GPU handle {gpu}.");
+        }
+
+        return state;
     }
 }

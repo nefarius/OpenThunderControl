@@ -216,4 +216,37 @@ public sealed class FanControllerTests
         Assert.Equal(35, second);
         Assert.Equal(calls, backend.SetControlCalls);
     }
+
+    [Fact]
+    public void ApplyCurveDutyWritesWhenAnySelectedGpuLacksMatchingCooler()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1, withCoolers: false);
+        using NvFanController controller = new(backend);
+        CurveConfig config = CurveConfig.Floor(35, 60, 80, 100, 0);
+        _ = controller.SetDuty(35, gpuIndex: 0, force: true);
+        int calls = backend.SetControlCalls;
+
+        int duty = controller.ApplyCurveDuty(config, 40, -1, gpuIndex: null, coolerId: null);
+
+        Assert.Equal(35, duty);
+        Assert.True(backend.SetControlCalls > calls);
+    }
+
+    [Fact]
+    public void ApplyCurveDutySkipsWriteWhenEverySelectedGpuMatches()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        CurveConfig config = CurveConfig.Floor(35, 60, 80, 100, 0);
+        _ = controller.SetDuty(35, gpuIndex: 0, force: true);
+        _ = controller.SetDuty(35, gpuIndex: 1, force: true);
+        int calls = backend.SetControlCalls;
+
+        int duty = controller.ApplyCurveDuty(config, 40, 35, gpuIndex: null, coolerId: null);
+
+        Assert.Equal(35, duty);
+        Assert.Equal(calls, backend.SetControlCalls);
+    }
 }

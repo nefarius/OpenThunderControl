@@ -224,9 +224,15 @@ public sealed class NvFanController : IDisposable
 
     private bool HasManualDuty(int? gpuIndex, uint? coolerId, uint duty)
     {
-        bool found = false;
-        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        if (gpus.Count == 0)
         {
+            return false;
+        }
+
+        foreach (GpuHandleInfo gpu in gpus)
+        {
+            bool gpuMatched = false;
             foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
             {
                 if (coolerId is not null && entry.CoolerId != coolerId.Value)
@@ -234,15 +240,20 @@ public sealed class NvFanController : IDisposable
                     continue;
                 }
 
-                found = true;
+                gpuMatched = true;
                 if (entry.Mode != FanControlMode.Manual || entry.Level != duty)
                 {
                     return false;
                 }
             }
+
+            if (!gpuMatched)
+            {
+                return false;
+            }
         }
 
-        return found;
+        return true;
     }
 
     public int? ReadTemperatureC(int gpuIndex)
