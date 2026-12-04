@@ -204,6 +204,17 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void ApplyCurveDutyRespectsReportedRange()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        CurveConfig config = CurveConfig.Floor(10, 60, 80, 100, 0);
+        NvApiException ex = Assert.Throws<NvApiException>(() =>
+            controller.ApplyCurveDuty(config, 40, -1, gpuIndex: 0, coolerId: null));
+        Assert.Contains("range 30..100", ex.Message);
+        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+    }
+
+    [Fact]
     public void ApplyCurveDutyWritesOnlyOnChange()
     {
         FakeNvApiBackend backend = new();

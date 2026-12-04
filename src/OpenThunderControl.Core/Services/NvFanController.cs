@@ -216,7 +216,7 @@ public sealed class NvFanController : IDisposable
         int duty = CurveEvaluator.Evaluate(config, temperatureC, previousDuty);
         if (!HasManualDuty(gpuIndex, coolerId, (uint)duty))
         {
-            _ = SetDuty((uint)duty, gpuIndex, coolerId, force: true, session);
+            _ = SetDuty((uint)duty, gpuIndex, coolerId, force: false, session);
         }
 
         return duty;
