@@ -134,9 +134,10 @@ public sealed class FanControllerTests
     {
         FakeNvApiBackend backend = new();
         using NvFanController controller = new(backend);
-        using FanControlSession session = controller.BeginSession(coolerId: 2);
+        using FanControlSession session = controller.BeginSession(coolerId: 2, restoreArbiters: true);
         _ = controller.SetDuty(55, coolerId: 2, session: session);
         _ = controller.SetDuty(70, coolerId: 1);
+        _ = controller.SetFanStop(false, coolerId: 2);
         backend.FailGetFanControl = true;
 
         RestoreResult restored = session.Restore();
@@ -149,6 +150,41 @@ public sealed class FanControllerTests
         FanChannelState second = report.Gpus[0].Fans.Single(f => f.CoolerId == 2);
         Assert.Equal(70u, first.DutyPercent);
         Assert.Equal(55u, second.DutyPercent);
+        Assert.NotNull(backend.Arbiters);
+        Assert.Contains(backend.Arbiters, a => a.Index == 2 && a.FanStopEnabled);
+    }
+
+    [Fact]
+    public void SetDutyRejectsSessionFromAnotherController()
+    {
+        using NvFanController owner = new(new FakeNvApiBackend());
+        using NvFanController other = new(new FakeNvApiBackend());
+        using FanControlSession session = owner.BeginSession();
+        NvApiException ex = Assert.Throws<NvApiException>(() => other.SetDuty(40, session: session));
+        Assert.Contains("does not belong", ex.Message);
+    }
+
+    [Fact]
+    public void SetDutyRejectsCoolerOutsideSessionScope()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(coolerId: 2);
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(40, coolerId: 1, session: session));
+        Assert.Contains("outside the fan session scope", ex.Message);
+        Assert.Equal(0, backend.SetControlCalls);
+        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+    }
+
+    [Fact]
+    public void SetDutyRejectsWriteAfterRestore()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55, session: session);
+        _ = session.Restore();
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(60, session: session));
+        Assert.Contains("already restored", ex.Message);
     }
 
     [Fact]
@@ -158,7 +194,7 @@ public sealed class FanControllerTests
         using NvFanController controller = new(backend);
         using FanControlSession session = controller.BeginSession(coolerId: 1, restoreArbiters: true);
         _ = controller.SetDuty(40, coolerId: 1, session: session);
-        _ = controller.SetFanStop(false, coolerId: 2);
+        _ = controller.SetFanStop(false);
 
         RestoreResult restored = session.Restore();
         Assert.True(restored.PreviousPolicy);

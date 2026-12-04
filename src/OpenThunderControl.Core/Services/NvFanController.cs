@@ -72,7 +72,8 @@ public sealed class NvFanController : IDisposable
         bool force = false,
         FanControlSession? session = null)
     {
-        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        void WriteOne(GpuHandleInfo gpu)
         {
             List<CoolerControlEntry> next = [];
             IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu.Handle);
@@ -104,7 +105,18 @@ public sealed class NvFanController : IDisposable
             }
 
             _backend.SetFanControl(gpu.Handle, next);
-            session?.MarkChanged(gpu.Index);
+        }
+
+        if (session is not null)
+        {
+            session.ExecuteWrite(this, gpus, coolerId, WriteOne);
+        }
+        else
+        {
+            foreach (GpuHandleInfo gpu in gpus)
+            {
+                WriteOne(gpu);
+            }
         }
 
         return Status(gpuIndex);
@@ -190,7 +202,7 @@ public sealed class NvFanController : IDisposable
                 restoreArbiters));
         }
 
-        return new FanControlSession(_backend, snapshots);
+        return new FanControlSession(this, _backend, snapshots);
     }
 
     public int ApplyCurveDuty(
@@ -202,12 +214,35 @@ public sealed class NvFanController : IDisposable
         FanControlSession? session = null)
     {
         int duty = CurveEvaluator.Evaluate(config, temperatureC, previousDuty);
-        if (duty != previousDuty)
+        if (!HasManualDuty(gpuIndex, coolerId, (uint)duty))
         {
             _ = SetDuty((uint)duty, gpuIndex, coolerId, force: true, session);
         }
 
         return duty;
+    }
+
+    private bool HasManualDuty(int? gpuIndex, uint? coolerId, uint duty)
+    {
+        bool found = false;
+        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        {
+            foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
+            {
+                if (coolerId is not null && entry.CoolerId != coolerId.Value)
+                {
+                    continue;
+                }
+
+                found = true;
+                if (entry.Mode != FanControlMode.Manual || entry.Level != duty)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return found;
     }
 
     public int? ReadTemperatureC(int gpuIndex)
@@ -299,6 +334,7 @@ public readonly record struct RestoreResult(
 
 public sealed class FanControlSession : IDisposable
 {
+    private readonly NvFanController _owner;
     private readonly INvApiBackend _backend;
     private readonly IReadOnlyList<FanSnapshot> _snapshots;
     private readonly object _restoreGate = new();
@@ -306,8 +342,9 @@ public sealed class FanControlSession : IDisposable
     private bool _restoreCompleted;
     private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
-    internal FanControlSession(INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
+    internal FanControlSession(NvFanController owner, INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
     {
+        _owner = owner;
         _backend = backend;
         _snapshots = snapshots;
     }
@@ -334,16 +371,61 @@ public sealed class FanControlSession : IDisposable
         }
     }
 
-    public void MarkChanged(int gpuIndex)
+    public bool HasChanges
     {
+        get
+        {
+            lock (_restoreGate)
+            {
+                return _changedGpus.Count > 0;
+            }
+        }
+    }
+
+    internal void ExecuteWrite(
+        NvFanController owner,
+        IReadOnlyList<GpuHandleInfo> gpus,
+        uint? coolerId,
+        Action<GpuHandleInfo> write)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(gpus);
+        ArgumentNullException.ThrowIfNull(write);
+
         lock (_restoreGate)
         {
             if (_restoreCompleted)
             {
-                return;
+                throw new NvApiException("Fan session already restored; duty write rejected.");
             }
 
-            _changedGpus.Add(gpuIndex);
+            if (!ReferenceEquals(owner, _owner))
+            {
+                throw new NvApiException("Fan session does not belong to this controller.");
+            }
+
+            foreach (GpuHandleInfo gpu in gpus)
+            {
+                FanSnapshot? snap = _snapshots.FirstOrDefault(s => s.GpuIndex == gpu.Index);
+                if (snap is null)
+                {
+                    throw new NvApiException($"GPU {gpu.Index} is outside the fan session scope.");
+                }
+
+                if (snap.CoolerId is uint captured && coolerId != captured)
+                {
+                    throw new NvApiException(
+                        coolerId is null
+                            ? $"Fan session is limited to cooler {captured}; refusing to write all coolers."
+                            : $"Cooler {coolerId.Value} is outside the fan session scope (captured cooler {captured}).");
+                }
+            }
+
+            foreach (GpuHandleInfo gpu in gpus)
+            {
+                write(gpu);
+                _changedGpus.Add(gpu.Index);
+            }
         }
     }
 
@@ -383,27 +465,27 @@ public sealed class FanControlSession : IDisposable
                     {
                         errors.Add(mergeError);
                     }
-
-                    continue;
                 }
-
-                try
+                else
                 {
-                    _backend.SetFanControl(snapshot.Handle, toWrite);
-                }
-                catch (Exception ex)
-                {
-                    previousOk = false;
                     try
                     {
-                        _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot.CoolerId));
-                        autoFallback = true;
+                        _backend.SetFanControl(snapshot.Handle, toWrite);
                     }
-                    catch (Exception fallbackEx)
+                    catch (Exception ex)
                     {
-                        failed = true;
-                        errors.Add(
-                            $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
+                        previousOk = false;
+                        try
+                        {
+                            _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot.CoolerId));
+                            autoFallback = true;
+                        }
+                        catch (Exception fallbackEx)
+                        {
+                            failed = true;
+                            errors.Add(
+                                $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
+                        }
                     }
                 }
 
@@ -479,6 +561,15 @@ public sealed class FanControlSession : IDisposable
             merged.Add(snap ?? entry);
         }
 
+        if (snapshot.CoolerId is uint requiredId
+            && (!live.Any(e => e.CoolerId == requiredId) || !snapshot.Control.Any(c => c.CoolerId == requiredId)))
+        {
+            toWrite = [];
+            error =
+                $"GPU {snapshot.GpuIndex} cooler {requiredId} is missing from live or captured control; skipped restore.";
+            return false;
+        }
+
         toWrite = merged;
         error = null;
         return true;
@@ -502,6 +593,14 @@ public sealed class FanControlSession : IDisposable
                     failed = true;
                     errors.Add(
                         $"GPU {snapshot.GpuIndex} live Fan Stop read failed; skipped arbiter restore of cooler {coolerId} to avoid overwriting other fans.");
+                    return;
+                }
+
+                if (!live.Any(e => e.Index == coolerId) || !snapshot.Arbiters.Any(a => a.Index == coolerId))
+                {
+                    failed = true;
+                    errors.Add(
+                        $"GPU {snapshot.GpuIndex} Fan Stop cooler {coolerId} is missing from live or captured arbiters; skipped arbiter restore.");
                     return;
                 }
 

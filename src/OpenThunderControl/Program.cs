@@ -191,11 +191,14 @@ internal static class Program
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
+            RestoreResult result;
             lock (fanGate)
             {
-                _ = session.Restore();
+                result = session.Restore();
             }
 
+            WriteRestoreOutcome(result);
+            Console.Error.Flush();
             done.Set();
         });
 
@@ -259,15 +262,19 @@ internal static class Program
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
+            RestoreResult result;
             lock (fanGate)
             {
-                _ = session.Restore();
+                result = session.Restore();
             }
 
+            WriteRestoreOutcome(result);
+            Console.Error.Flush();
             done.Set();
         });
 
         int restoreExit = ExitOk;
+        NvApiException? applyError = null;
         try
         {
             bool wrote;
@@ -287,7 +294,14 @@ internal static class Program
 
             if (wrote && report is not null)
             {
-                WriteReport(report, options);
+                if (options.Json)
+                {
+                    ConsoleRenderer.WriteStatus(report, Console.Error, useColor: false);
+                }
+                else
+                {
+                    WriteReport(report, options);
+                }
             }
             else
             {
@@ -305,10 +319,27 @@ internal static class Program
                 done.Wait();
             }
         }
+        catch (NvApiException ex)
+        {
+            applyError = ex;
+        }
         finally
         {
+            bool hadWrites = session.HasChanges;
             restoreExit = CompleteRestore(session, fanGate);
+            if (applyError is not null && hadWrites && session.LastRestore.PreviousPolicy)
+            {
+                Console.Error.WriteLine("Restored previous fan policy after the duty write failed.");
+            }
+
             ConsoleRestoreHook.Unregister();
+        }
+
+        if (applyError is not null)
+        {
+            Console.Error.WriteLine(applyError.Message);
+            WriteReport(controller.Status(options.GpuIndex), options);
+            return ExitRuntime;
         }
 
         WriteReport(controller.Status(options.GpuIndex), options);
@@ -323,19 +354,23 @@ internal static class Program
             result = session.Restore();
         }
 
+        WriteRestoreOutcome(result);
+        return result.Failed ? ExitRuntime : ExitOk;
+    }
+
+    private static void WriteRestoreOutcome(RestoreResult result)
+    {
         if (result.Failed)
         {
             Console.Error.WriteLine(
                 result.Error is string error ? $"Fan restore failed: {error}" : "Fan restore failed.");
-            return ExitRuntime;
+            return;
         }
 
         if (result.AutoFallback)
         {
             Console.Error.WriteLine("Previous fan policy restore failed; fell back to automatic control.");
         }
-
-        return ExitOk;
     }
 
     private static int RunHardware(string[] args, Func<NvFanController, CliOptions, int> action)
