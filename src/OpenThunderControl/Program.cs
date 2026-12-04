@@ -203,7 +203,7 @@ internal static class Program
         });
 
         int[] previous = Enumerable.Repeat(-1, gpuIndexes.Count).ToArray();
-        Console.Error.WriteLine("Curve/floor active. Ctrl+C restores automatic fan control.");
+        Console.Error.WriteLine("Curve/floor active. Ctrl+C restores the previous fan policy.");
         int restoreExit = ExitOk;
         try
         {
@@ -349,12 +349,18 @@ internal static class Program
     private static int CompleteRestore(FanControlSession session, object fanGate)
     {
         RestoreResult result;
+        bool alreadyRestored;
         lock (fanGate)
         {
+            alreadyRestored = session.IsRestored;
             result = session.Restore();
         }
 
-        WriteRestoreOutcome(result);
+        if (!alreadyRestored)
+        {
+            WriteRestoreOutcome(result);
+        }
+
         return result.Failed ? ExitRuntime : ExitOk;
     }
 
@@ -370,6 +376,12 @@ internal static class Program
         if (result.AutoFallback)
         {
             Console.Error.WriteLine("Previous fan policy restore failed; fell back to automatic control.");
+            return;
+        }
+
+        if (result.PreviousPolicy)
+        {
+            Console.Error.WriteLine("Restored the previous fan policy.");
         }
     }
 
