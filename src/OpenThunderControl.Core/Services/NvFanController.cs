@@ -72,7 +72,7 @@ public sealed class NvFanController : IDisposable
         bool force = false,
         FanControlSession? session = null)
     {
-        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex, session);
         Dictionary<int, IReadOnlyList<CoolerControlEntry>> planned = [];
         foreach (GpuHandleInfo gpu in gpus)
         {
@@ -193,8 +193,9 @@ public sealed class NvFanController : IDisposable
         uint duty = ClampToDeviceRange(
             gpuIndex,
             coolerId,
-            (uint)CurveEvaluator.Evaluate(config, temperatureC, previousDuty));
-        if (!HasManualDuty(gpuIndex, coolerId, duty))
+            (uint)CurveEvaluator.Evaluate(config, temperatureC, previousDuty),
+            session);
+        if (!HasManualDuty(gpuIndex, coolerId, duty, session))
         {
             _ = SetDuty(duty, gpuIndex, coolerId, force: false, session);
         }
@@ -236,12 +237,16 @@ public sealed class NvFanController : IDisposable
         return next;
     }
 
-    private uint ClampToDeviceRange(int? gpuIndex, uint? coolerId, uint duty)
+    private uint ClampToDeviceRange(
+        int? gpuIndex,
+        uint? coolerId,
+        uint duty,
+        FanControlSession? session = null)
     {
         uint min = 0;
         uint max = 100;
         bool any = false;
-        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex, session))
         {
             IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu.Handle);
             foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
@@ -279,9 +284,13 @@ public sealed class NvFanController : IDisposable
         return Math.Clamp(duty, min, max);
     }
 
-    private bool HasManualDuty(int? gpuIndex, uint? coolerId, uint duty)
+    private bool HasManualDuty(
+        int? gpuIndex,
+        uint? coolerId,
+        uint duty,
+        FanControlSession? session = null)
     {
-        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex, session);
         if (gpus.Count == 0)
         {
             return false;
@@ -313,9 +322,9 @@ public sealed class NvFanController : IDisposable
         return true;
     }
 
-    public int? ReadTemperatureC(int gpuIndex)
+    public int? ReadTemperatureC(int gpuIndex, FanControlSession? session = null)
     {
-        GpuHandleInfo gpu = SelectGpus(gpuIndex).Single();
+        GpuHandleInfo gpu = SelectGpus(gpuIndex, session).Single();
         return _backend.GetGpuTemperatureC(gpu.Handle);
     }
 
@@ -349,7 +358,13 @@ public sealed class NvFanController : IDisposable
         return arbiters.Any(a => a.FanStopEnabled);
     }
 
-    private IReadOnlyList<GpuHandleInfo> SelectGpus(int? gpuIndex)
+    private IReadOnlyList<GpuHandleInfo> SelectGpus(int? gpuIndex, FanControlSession? session = null)
+    {
+        IReadOnlyList<GpuHandleInfo> gpus = SelectLiveGpus(gpuIndex);
+        return session is null ? gpus : session.BindToCapturedHandles(gpus);
+    }
+
+    private IReadOnlyList<GpuHandleInfo> SelectLiveGpus(int? gpuIndex)
     {
         IReadOnlyList<GpuHandleInfo> gpus = _backend.EnumerateGpus();
         if (gpus.Count == 0)
@@ -480,6 +495,12 @@ public sealed class FanControlSession : IDisposable
                     throw new NvApiException($"GPU {gpu.Index} is outside the fan session scope.");
                 }
 
+                if (snap.Handle != gpu.Handle)
+                {
+                    throw new NvApiException(
+                        $"GPU {gpu.Index} handle changed during the fan session; refusing duty write.");
+                }
+
                 if (snap.CoolerId is uint captured && coolerId != captured)
                 {
                     throw new NvApiException(
@@ -495,6 +516,26 @@ public sealed class FanControlSession : IDisposable
                 _changedGpus.Add(gpu.Index);
             }
         }
+    }
+
+    internal IReadOnlyList<GpuHandleInfo> BindToCapturedHandles(IReadOnlyList<GpuHandleInfo> requested)
+    {
+        ArgumentNullException.ThrowIfNull(requested);
+
+        GpuHandleInfo[] bound = new GpuHandleInfo[requested.Count];
+        for (int i = 0; i < requested.Count; i++)
+        {
+            GpuHandleInfo gpu = requested[i];
+            FanSnapshot? snap = _snapshots.FirstOrDefault(s => s.GpuIndex == gpu.Index);
+            if (snap is null)
+            {
+                throw new NvApiException($"GPU {gpu.Index} is outside the fan session scope.");
+            }
+
+            bound[i] = gpu with { Handle = snap.Handle };
+        }
+
+        return bound;
     }
 
     public RestoreResult Restore()
@@ -525,10 +566,11 @@ public sealed class FanControlSession : IDisposable
                     continue;
                 }
 
+                bool gpuFailed = false;
                 if (!TryBuildRestoreControl(snapshot, out IReadOnlyList<CoolerControlEntry> toWrite, out string? mergeError))
                 {
                     previousOk = false;
-                    failed = true;
+                    gpuFailed = true;
                     if (mergeError is not null)
                     {
                         errors.Add(mergeError);
@@ -550,14 +592,19 @@ public sealed class FanControlSession : IDisposable
                         }
                         catch (Exception fallbackEx)
                         {
-                            failed = true;
+                            gpuFailed = true;
                             errors.Add(
                                 $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
                         }
                     }
                 }
 
-                RestoreArbiters(snapshot, errors, ref failed);
+                RestoreArbiters(snapshot, errors, ref gpuFailed);
+                failed |= gpuFailed;
+                if (!gpuFailed)
+                {
+                    _changedGpus.Remove(snapshot.GpuIndex);
+                }
             }
 
             _lastRestore = new RestoreResult(
@@ -566,7 +613,7 @@ public sealed class FanControlSession : IDisposable
                 AutoFallback: autoFallback && !failed,
                 Failed: failed,
                 Error: errors.Count == 0 ? null : string.Join(" ", errors));
-            _restoreCompleted = true;
+            _restoreCompleted = _changedGpus.Count == 0;
             return _lastRestore;
         }
     }
@@ -581,18 +628,29 @@ public sealed class FanControlSession : IDisposable
         out IReadOnlyList<CoolerControlEntry> toWrite,
         out string? error)
     {
-        IReadOnlyList<CoolerControlEntry> live;
-        try
+        IReadOnlyList<CoolerControlEntry>? live = null;
+        Exception? readError = null;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            live = _backend.GetFanControl(snapshot.Handle);
+            try
+            {
+                live = _backend.GetFanControl(snapshot.Handle);
+                readError = null;
+                break;
+            }
+            catch (Exception ex)
+            {
+                readError = ex;
+            }
         }
-        catch (Exception ex)
+
+        if (readError is not null || live is null)
         {
             if (snapshot.CoolerId is not null)
             {
                 toWrite = [];
                 error =
-                    $"GPU {snapshot.GpuIndex} live control read failed; skipped restore of cooler {snapshot.CoolerId.Value} to avoid overwriting other coolers ({ex.Message}).";
+                    $"GPU {snapshot.GpuIndex} live control read failed; skipped restore of cooler {snapshot.CoolerId.Value} to avoid overwriting other coolers ({readError?.Message}).";
                 return false;
             }
 
@@ -636,6 +694,19 @@ public sealed class FanControlSession : IDisposable
             error =
                 $"GPU {snapshot.GpuIndex} cooler {requiredId} is missing from live or captured control; skipped restore.";
             return false;
+        }
+
+        if (snapshot.CoolerId is null)
+        {
+            CoolerControlEntry? missing = snapshot.Control.FirstOrDefault(
+                captured => live.All(entry => entry.CoolerId != captured.CoolerId));
+            if (missing is not null)
+            {
+                toWrite = [];
+                error =
+                    $"GPU {snapshot.GpuIndex} cooler {missing.CoolerId} is missing from live control; skipped restore.";
+                return false;
+            }
         }
 
         toWrite = merged;

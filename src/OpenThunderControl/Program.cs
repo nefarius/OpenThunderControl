@@ -191,14 +191,7 @@ internal static class Program
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
-            RestoreResult result;
-            lock (fanGate)
-            {
-                result = session.Restore();
-            }
-
-            WriteRestoreOutcome(result);
-            Console.Error.Flush();
+            RestoreAndReport(session, fanGate);
             done.Set();
         });
 
@@ -219,7 +212,7 @@ internal static class Program
                     for (int i = 0; i < gpuIndexes.Count; i++)
                     {
                         int gpuIndex = gpuIndexes[i];
-                        int? temp = controller.ReadTemperatureC(gpuIndex);
+                        int? temp = controller.ReadTemperatureC(gpuIndex, session);
                         if (temp is null)
                         {
                             throw new NvApiException(
@@ -262,14 +255,7 @@ internal static class Program
         using ManualResetEventSlim done = new(false);
         ConsoleRestoreHook.Register(() =>
         {
-            RestoreResult result;
-            lock (fanGate)
-            {
-                result = session.Restore();
-            }
-
-            WriteRestoreOutcome(result);
-            Console.Error.Flush();
+            RestoreAndReport(session, fanGate);
             done.Set();
         });
 
@@ -348,20 +334,22 @@ internal static class Program
 
     private static int CompleteRestore(FanControlSession session, object fanGate)
     {
-        RestoreResult result;
-        bool alreadyRestored;
+        RestoreAndReport(session, fanGate);
+        return session.LastRestore.Failed ? ExitRuntime : ExitOk;
+    }
+
+    private static void RestoreAndReport(FanControlSession session, object fanGate)
+    {
         lock (fanGate)
         {
-            alreadyRestored = session.IsRestored;
-            result = session.Restore();
+            bool alreadyRestored = session.IsRestored;
+            RestoreResult result = session.Restore();
+            if (!alreadyRestored)
+            {
+                WriteRestoreOutcome(result);
+                Console.Error.Flush();
+            }
         }
-
-        if (!alreadyRestored)
-        {
-            WriteRestoreOutcome(result);
-        }
-
-        return result.Failed ? ExitRuntime : ExitOk;
     }
 
     private static void WriteRestoreOutcome(RestoreResult result)

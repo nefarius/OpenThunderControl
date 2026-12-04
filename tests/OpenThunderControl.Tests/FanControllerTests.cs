@@ -142,6 +142,7 @@ public sealed class FanControllerTests
 
         RestoreResult restored = session.Restore();
         Assert.True(restored.Failed);
+        Assert.False(session.IsRestored);
         Assert.Contains("live control read failed", restored.Error);
 
         backend.FailGetFanControl = false;
@@ -152,6 +153,49 @@ public sealed class FanControllerTests
         Assert.Equal(55u, second.DutyPercent);
         Assert.NotNull(backend.Arbiters);
         Assert.Contains(backend.Arbiters, a => a.Index == 2 && a.FanStopEnabled);
+
+        RestoreResult retried = session.Restore();
+        Assert.True(retried.PreviousPolicy);
+        Assert.True(session.IsRestored);
+        Assert.Equal(FanControlMode.Auto, controller.Status().Gpus[0].Fans.Single(f => f.CoolerId == 2).Mode);
+        Assert.Equal(70u, controller.Status().Gpus[0].Fans.Single(f => f.CoolerId == 1).DutyPercent);
+    }
+
+    [Fact]
+    public void SessionRestoreFailsWhenLiveListOmitsACapturedCooler()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55, session: session);
+        backend.RemoveCooler(2);
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.Failed);
+        Assert.False(session.IsRestored);
+        Assert.Contains("missing from live control", restored.Error);
+        Assert.Equal(55u, controller.Status().Gpus[0].Fans.Single(f => f.CoolerId == 1).DutyPercent);
+    }
+
+    [Fact]
+    public void SessionWriteFollowsCapturedHandleWhenEnumerationOrderChanges()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(gpuIndex: 0);
+        _ = controller.SetDuty(55, gpuIndex: 0, session: session);
+        backend.SwapEnumerationHandles(0, 1);
+        _ = controller.SetDuty(60, gpuIndex: 0, session: session);
+
+        GpuSummary liveZero = controller.Status(0).Gpus.Single();
+        GpuSummary liveOne = controller.Status(1).Gpus.Single();
+        Assert.All(liveZero.Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.All(liveOne.Fans, fan => Assert.Equal(60u, fan.DutyPercent));
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.PreviousPolicy);
+        Assert.All(controller.Status(1).Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
     }
 
     [Fact]

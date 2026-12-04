@@ -80,6 +80,30 @@ internal sealed class FakeNvApiBackend : INvApiBackend
             .ToList();
     }
 
+    public void SwapEnumerationHandles(int indexA, int indexB)
+    {
+        int a = _enumerated.FindIndex(gpu => gpu.Index == indexA);
+        int b = _enumerated.FindIndex(gpu => gpu.Index == indexB);
+        if (a < 0 || b < 0)
+        {
+            throw new InvalidOperationException("GPU index does not exist.");
+        }
+
+        nint handleA = _enumerated[a].Handle;
+        nint handleB = _enumerated[b].Handle;
+        _enumerated[a] = _enumerated[a] with { Handle = handleB };
+        _enumerated[b] = _enumerated[b] with { Handle = handleA };
+    }
+
+    public void RemoveCooler(uint coolerId)
+    {
+        GpuState state = Primary;
+        state.Info.RemoveAll(entry => entry.CoolerId == coolerId);
+        state.Status.RemoveAll(entry => entry.CoolerId == coolerId);
+        state.Control.RemoveAll(entry => entry.CoolerId == coolerId);
+        state.Arbiters?.RemoveAll(entry => entry.Index == coolerId);
+    }
+
     public IReadOnlyList<GpuHandleInfo> EnumerateGpus()
     {
         return _enumerated;
