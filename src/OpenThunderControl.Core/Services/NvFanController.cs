@@ -94,9 +94,21 @@ public sealed class NvFanController : IDisposable
         }
         else
         {
+            List<int> written = [];
             foreach (GpuHandleInfo gpu in gpus)
             {
-                WriteOne(gpu);
+                try
+                {
+                    WriteOne(gpu);
+                }
+                catch (Exception ex) when (written.Count > 0)
+                {
+                    throw new NvApiException(
+                        $"GPU {gpu.Index} duty write failed ({ex.Message}); GPU(s) {string.Join(", ", written)} were already changed and stay in manual mode. Run 'otc auto' to revert.",
+                        ex);
+                }
+
+                written.Add(gpu.Index);
             }
         }
 

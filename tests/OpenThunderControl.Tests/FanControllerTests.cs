@@ -305,6 +305,21 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void OneShotDutyFailureNamesGpusAlreadyChanged()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        backend.SetControlFailures.Enqueue(false);
+        backend.SetControlFailures.Enqueue(true);
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(55));
+        Assert.Contains("GPU 1 duty write failed", ex.Message);
+        Assert.Contains("GPU(s) 0 were already changed", ex.Message);
+        Assert.All(controller.Status(0).Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Manual, fan.Mode));
+    }
+
+    [Fact]
     public void SessionRefusesWriteWhenLiveHandleDivergesFromCapture()
     {
         FakeNvApiBackend backend = new();
