@@ -73,38 +73,15 @@ public sealed class NvFanController : IDisposable
         FanControlSession? session = null)
     {
         IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        Dictionary<int, IReadOnlyList<CoolerControlEntry>> planned = [];
+        foreach (GpuHandleInfo gpu in gpus)
+        {
+            planned[gpu.Index] = BuildDutyWrite(gpu, percent, coolerId, force);
+        }
+
         void WriteOne(GpuHandleInfo gpu)
         {
-            List<CoolerControlEntry> next = [];
-            IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu.Handle);
-            foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
-            {
-                if (coolerId is not null && entry.CoolerId != coolerId.Value)
-                {
-                    next.Add(entry);
-                    continue;
-                }
-
-                CoolerStatusEntry? limits = status.FirstOrDefault(s => s.CoolerId == entry.CoolerId);
-                uint duty = percent;
-                if (!force && limits is not null)
-                {
-                    if (percent < limits.MinLevel || percent > limits.MaxLevel)
-                    {
-                        throw new NvApiException(
-                            $"Duty {percent}% is outside cooler {entry.CoolerId} range {limits.MinLevel}..{limits.MaxLevel}%. Pass --force to override.");
-                    }
-                }
-
-                next.Add(entry with { Level = duty, Mode = FanControlMode.Manual });
-            }
-
-            if (coolerId is not null && next.TrueForAll(e => e.CoolerId != coolerId.Value))
-            {
-                throw new NvApiException($"GPU {gpu.Index} has no cooler {coolerId.Value}.");
-            }
-
-            _backend.SetFanControl(gpu.Handle, next);
+            _backend.SetFanControl(gpu.Handle, planned[gpu.Index]);
         }
 
         if (session is not null)
@@ -213,13 +190,93 @@ public sealed class NvFanController : IDisposable
         uint? coolerId,
         FanControlSession? session = null)
     {
-        int duty = CurveEvaluator.Evaluate(config, temperatureC, previousDuty);
-        if (!HasManualDuty(gpuIndex, coolerId, (uint)duty))
+        uint duty = ClampToDeviceRange(
+            gpuIndex,
+            coolerId,
+            (uint)CurveEvaluator.Evaluate(config, temperatureC, previousDuty));
+        if (!HasManualDuty(gpuIndex, coolerId, duty))
         {
-            _ = SetDuty((uint)duty, gpuIndex, coolerId, force: false, session);
+            _ = SetDuty(duty, gpuIndex, coolerId, force: false, session);
         }
 
-        return duty;
+        return (int)duty;
+    }
+
+    private IReadOnlyList<CoolerControlEntry> BuildDutyWrite(
+        GpuHandleInfo gpu,
+        uint percent,
+        uint? coolerId,
+        bool force)
+    {
+        List<CoolerControlEntry> next = [];
+        IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu.Handle);
+        foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
+        {
+            if (coolerId is not null && entry.CoolerId != coolerId.Value)
+            {
+                next.Add(entry);
+                continue;
+            }
+
+            CoolerStatusEntry? limits = status.FirstOrDefault(s => s.CoolerId == entry.CoolerId);
+            if (!force && limits is not null && (percent < limits.MinLevel || percent > limits.MaxLevel))
+            {
+                throw new NvApiException(
+                    $"Duty {percent}% is outside cooler {entry.CoolerId} range {limits.MinLevel}..{limits.MaxLevel}%. Pass --force to override.");
+            }
+
+            next.Add(entry with { Level = percent, Mode = FanControlMode.Manual });
+        }
+
+        if (coolerId is not null && next.TrueForAll(e => e.CoolerId != coolerId.Value))
+        {
+            throw new NvApiException($"GPU {gpu.Index} has no cooler {coolerId.Value}.");
+        }
+
+        return next;
+    }
+
+    private uint ClampToDeviceRange(int? gpuIndex, uint? coolerId, uint duty)
+    {
+        uint min = 0;
+        uint max = 100;
+        bool any = false;
+        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        {
+            IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu.Handle);
+            foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
+            {
+                if (coolerId is not null && entry.CoolerId != coolerId.Value)
+                {
+                    continue;
+                }
+
+                CoolerStatusEntry? limits = status.FirstOrDefault(s => s.CoolerId == entry.CoolerId);
+                if (limits is null)
+                {
+                    continue;
+                }
+
+                if (!any)
+                {
+                    min = limits.MinLevel;
+                    max = limits.MaxLevel;
+                    any = true;
+                }
+                else
+                {
+                    min = Math.Max(min, limits.MinLevel);
+                    max = Math.Min(max, limits.MaxLevel);
+                }
+            }
+        }
+
+        if (!any || min > max)
+        {
+            return duty;
+        }
+
+        return Math.Clamp(duty, min, max);
     }
 
     private bool HasManualDuty(int? gpuIndex, uint? coolerId, uint duty)

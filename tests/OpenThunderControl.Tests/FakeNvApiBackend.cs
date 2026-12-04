@@ -70,6 +70,16 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         _gpus[handle] = state;
     }
 
+    public void SetCoolerLevels(int gpuIndex, uint minLevel, uint maxLevel)
+    {
+        GpuHandleInfo gpu = _enumerated.FirstOrDefault(g => g.Index == gpuIndex)
+            ?? throw new InvalidOperationException($"GPU index {gpuIndex} does not exist.");
+        GpuState state = Gpu(gpu.Handle);
+        state.Status = state.Status
+            .Select(status => status with { MinLevel = minLevel, MaxLevel = maxLevel })
+            .ToList();
+    }
+
     public IReadOnlyList<GpuHandleInfo> EnumerateGpus()
     {
         return _enumerated;

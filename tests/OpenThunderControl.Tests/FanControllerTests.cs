@@ -204,14 +204,47 @@ public sealed class FanControllerTests
     }
 
     [Fact]
-    public void ApplyCurveDutyRespectsReportedRange()
+    public void SetDutyDoesNotWriteWhenLaterGpuFailsRange()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        backend.SetCoolerLevels(1, 50, 100);
+        using NvFanController controller = new(backend);
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(40));
+        Assert.Contains("range 50..100", ex.Message);
+        Assert.Equal(0, backend.SetControlCalls);
+        Assert.All(controller.Status().Gpus, gpu =>
+            Assert.All(gpu.Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode)));
+    }
+
+    [Fact]
+    public void ApplyCurveDutyClampsToReportedRange()
     {
         using NvFanController controller = new(new FakeNvApiBackend());
         CurveConfig config = CurveConfig.Floor(10, 60, 80, 100, 0);
-        NvApiException ex = Assert.Throws<NvApiException>(() =>
-            controller.ApplyCurveDuty(config, 40, -1, gpuIndex: 0, coolerId: null));
-        Assert.Contains("range 30..100", ex.Message);
-        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        int duty = controller.ApplyCurveDuty(config, 40, -1, gpuIndex: 0, coolerId: null);
+        Assert.Equal(30, duty);
+        Assert.All(controller.Status().Gpus[0].Fans, fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(30u, fan.DutyPercent);
+        });
+    }
+
+    [Fact]
+    public void ApplyCurveDutyClampsEmergencyToReportedMax()
+    {
+        FakeNvApiBackend backend = new();
+        backend.SetCoolerLevels(0, 30, 90);
+        using NvFanController controller = new(backend);
+        CurveConfig config = CurveConfig.Floor(35, 60, 80, 100, 0, emergencyC: 90);
+        int duty = controller.ApplyCurveDuty(config, 90, -1, gpuIndex: 0, coolerId: null);
+        Assert.Equal(90, duty);
+        Assert.All(controller.Status().Gpus[0].Fans, fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(90u, fan.DutyPercent);
+        });
     }
 
     [Fact]
