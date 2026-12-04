@@ -86,7 +86,10 @@ internal static class Program
         {
             if (parsed.Hold || parsed.DurationSeconds is not null)
             {
-                return Hold(controller, parsed, () => controller.SetDuty(percent, parsed.GpuIndex, parsed.CoolerId, parsed.Force));
+                return Hold(
+                    controller,
+                    parsed,
+                    session => controller.SetDuty(percent, parsed.GpuIndex, parsed.CoolerId, parsed.Force, session));
             }
 
             WriteReport(controller.SetDuty(percent, parsed.GpuIndex, parsed.CoolerId, parsed.Force), parsed);
@@ -225,7 +228,8 @@ internal static class Program
                             temp.Value,
                             previous[i],
                             gpuIndex,
-                            options.CoolerId);
+                            options.CoolerId,
+                            session);
                         Console.Error.WriteLine(
                             gpuIndexes.Count == 1
                                 ? $"{DateTime.Now:HH:mm:ss}  {temp} C -> {previous[i]}%"
@@ -248,7 +252,7 @@ internal static class Program
         return restoreExit;
     }
 
-    private static int Hold(NvFanController controller, CliOptions options, Func<StatusReport> apply)
+    private static int Hold(NvFanController controller, CliOptions options, Func<FanControlSession, StatusReport> apply)
     {
         object fanGate = new();
         using FanControlSession session = controller.BeginSession(options.GpuIndex, options.CoolerId);
@@ -263,43 +267,50 @@ internal static class Program
             done.Set();
         });
 
-        bool wrote;
-        StatusReport? report = null;
-        lock (fanGate)
+        int restoreExit = ExitOk;
+        try
         {
-            if (session.IsRestored)
+            bool wrote;
+            StatusReport? report = null;
+            lock (fanGate)
             {
-                wrote = false;
+                if (session.IsRestored)
+                {
+                    wrote = false;
+                }
+                else
+                {
+                    report = apply(session);
+                    wrote = true;
+                }
+            }
+
+            if (wrote && report is not null)
+            {
+                WriteReport(report, options);
             }
             else
             {
-                report = apply();
-                wrote = true;
+                Console.Error.WriteLine("Fan restore already ran; skipped the requested duty write.");
+            }
+
+            if (options.DurationSeconds is int seconds)
+            {
+                Console.Error.WriteLine($"Holding for {seconds}s. Ctrl+C restores the previous fan policy.");
+                _ = done.Wait(TimeSpan.FromSeconds(seconds));
+            }
+            else
+            {
+                Console.Error.WriteLine("Holding until Ctrl+C. The previous fan policy is restored on exit.");
+                done.Wait();
             }
         }
-
-        if (wrote && report is not null)
+        finally
         {
-            WriteReport(report, options);
-        }
-        else
-        {
-            Console.Error.WriteLine("Fan restore already ran; skipped the requested duty write.");
+            restoreExit = CompleteRestore(session, fanGate);
+            ConsoleRestoreHook.Unregister();
         }
 
-        if (options.DurationSeconds is int seconds)
-        {
-            Console.Error.WriteLine($"Holding for {seconds}s. Ctrl+C restores the previous fan policy.");
-            _ = done.Wait(TimeSpan.FromSeconds(seconds));
-        }
-        else
-        {
-            Console.Error.WriteLine("Holding until Ctrl+C. The previous fan policy is restored on exit.");
-            done.Wait();
-        }
-
-        int restoreExit = CompleteRestore(session, fanGate);
-        ConsoleRestoreHook.Unregister();
         WriteReport(controller.Status(options.GpuIndex), options);
         return restoreExit;
     }

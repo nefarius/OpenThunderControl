@@ -85,7 +85,7 @@ public sealed class FanControllerTests
         FakeNvApiBackend backend = new();
         using NvFanController controller = new(backend);
         using FanControlSession session = controller.BeginSession();
-        _ = controller.SetDuty(55);
+        _ = controller.SetDuty(55, session: session);
         Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Manual, fan.Mode));
         RestoreResult restored = session.Restore();
         Assert.True(restored.PreviousPolicy);
@@ -94,12 +94,26 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void SessionRestoreSkipsWhenNoWriteOccurred()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55);
+        int writes = backend.SetControlCalls;
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.PreviousPolicy);
+        Assert.Equal(writes, backend.SetControlCalls);
+        Assert.All(controller.Status().Gpus[0].Fans, fan => Assert.Equal(FanControlMode.Manual, fan.Mode));
+    }
+
+    [Fact]
     public void SessionRestoreKeepsUntargetedCoolerAndFanStop()
     {
         FakeNvApiBackend backend = new();
         using NvFanController controller = new(backend);
         using FanControlSession session = controller.BeginSession(coolerId: 2);
-        _ = controller.SetDuty(55, coolerId: 2);
+        _ = controller.SetDuty(55, coolerId: 2, session: session);
         _ = controller.SetDuty(70, coolerId: 1);
         _ = controller.SetFanStop(false);
 
@@ -113,6 +127,44 @@ public sealed class FanControllerTests
         Assert.Equal(70u, first.DutyPercent);
         Assert.Equal(FanControlMode.Auto, second.Mode);
         Assert.All(report.Gpus[0].Fans, fan => Assert.False(fan.FanStopEnabled));
+    }
+
+    [Fact]
+    public void SessionRestoreFailsWhenLiveControlReadFailsForOneCooler()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(coolerId: 2);
+        _ = controller.SetDuty(55, coolerId: 2, session: session);
+        _ = controller.SetDuty(70, coolerId: 1);
+        backend.FailGetFanControl = true;
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.Failed);
+        Assert.Contains("live control read failed", restored.Error);
+
+        backend.FailGetFanControl = false;
+        StatusReport report = controller.Status();
+        FanChannelState first = report.Gpus[0].Fans.Single(f => f.CoolerId == 1);
+        FanChannelState second = report.Gpus[0].Fans.Single(f => f.CoolerId == 2);
+        Assert.Equal(70u, first.DutyPercent);
+        Assert.Equal(55u, second.DutyPercent);
+    }
+
+    [Fact]
+    public void SessionArbiterRestoreKeepsUntargetedFanStop()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(coolerId: 1, restoreArbiters: true);
+        _ = controller.SetDuty(40, coolerId: 1, session: session);
+        _ = controller.SetFanStop(false, coolerId: 2);
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.PreviousPolicy);
+        Assert.NotNull(backend.Arbiters);
+        Assert.Contains(backend.Arbiters, a => a.Index == 1 && a.FanStopEnabled);
+        Assert.Contains(backend.Arbiters, a => a.Index == 2 && !a.FanStopEnabled);
     }
 
     [Fact]

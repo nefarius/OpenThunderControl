@@ -31,6 +31,10 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public int SetControlCalls { get; private set; }
 
+    public bool FailGetFanControl { get; set; }
+
+    public IReadOnlyList<ArbiterControlEntry>? Arbiters => _arbiters;
+
     public IReadOnlyList<GpuHandleInfo> EnumerateGpus()
     {
         return [new GpuHandleInfo(0, _gpu)];
@@ -63,6 +67,11 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public IReadOnlyList<CoolerControlEntry> GetFanControl(nint gpu)
     {
+        if (FailGetFanControl)
+        {
+            throw new NvApiException("GetFanControl failed.");
+        }
+
         return _control;
     }
 

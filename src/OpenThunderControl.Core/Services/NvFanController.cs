@@ -65,7 +65,12 @@ public sealed class NvFanController : IDisposable
         return new StatusReport { Gpus = gpus };
     }
 
-    public StatusReport SetDuty(uint percent, int? gpuIndex = null, uint? coolerId = null, bool force = false)
+    public StatusReport SetDuty(
+        uint percent,
+        int? gpuIndex = null,
+        uint? coolerId = null,
+        bool force = false,
+        FanControlSession? session = null)
     {
         foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
         {
@@ -99,6 +104,7 @@ public sealed class NvFanController : IDisposable
             }
 
             _backend.SetFanControl(gpu.Handle, next);
+            session?.MarkChanged(gpu.Index);
         }
 
         return Status(gpuIndex);
@@ -187,12 +193,18 @@ public sealed class NvFanController : IDisposable
         return new FanControlSession(_backend, snapshots);
     }
 
-    public int ApplyCurveDuty(CurveConfig config, double temperatureC, int previousDuty, int? gpuIndex, uint? coolerId)
+    public int ApplyCurveDuty(
+        CurveConfig config,
+        double temperatureC,
+        int previousDuty,
+        int? gpuIndex,
+        uint? coolerId,
+        FanControlSession? session = null)
     {
         int duty = CurveEvaluator.Evaluate(config, temperatureC, previousDuty);
         if (duty != previousDuty)
         {
-            _ = SetDuty((uint)duty, gpuIndex, coolerId, force: true);
+            _ = SetDuty((uint)duty, gpuIndex, coolerId, force: true, session);
         }
 
         return duty;
@@ -289,7 +301,9 @@ public sealed class FanControlSession : IDisposable
 {
     private readonly INvApiBackend _backend;
     private readonly IReadOnlyList<FanSnapshot> _snapshots;
-    private int _restored;
+    private readonly object _restoreGate = new();
+    private readonly HashSet<int> _changedGpus = [];
+    private bool _restoreCompleted;
     private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
     internal FanControlSession(INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
@@ -298,68 +312,113 @@ public sealed class FanControlSession : IDisposable
         _snapshots = snapshots;
     }
 
-    public bool IsRestored => Volatile.Read(ref _restored) != 0;
+    public bool IsRestored
+    {
+        get
+        {
+            lock (_restoreGate)
+            {
+                return _restoreCompleted;
+            }
+        }
+    }
 
-    public RestoreResult LastRestore => _lastRestore;
+    public RestoreResult LastRestore
+    {
+        get
+        {
+            lock (_restoreGate)
+            {
+                return _lastRestore;
+            }
+        }
+    }
+
+    public void MarkChanged(int gpuIndex)
+    {
+        lock (_restoreGate)
+        {
+            if (_restoreCompleted)
+            {
+                return;
+            }
+
+            _changedGpus.Add(gpuIndex);
+        }
+    }
 
     public RestoreResult Restore()
     {
-        if (Interlocked.Exchange(ref _restored, 1) != 0)
+        lock (_restoreGate)
         {
-            return _lastRestore;
-        }
-
-        bool previousOk = true;
-        bool autoFallback = false;
-        bool failed = false;
-        List<string> errors = [];
-
-        foreach (FanSnapshot snapshot in _snapshots)
-        {
-            IReadOnlyList<CoolerControlEntry> toWrite = MergeControl(snapshot);
-            try
+            if (_restoreCompleted)
             {
-                _backend.SetFanControl(snapshot.Handle, toWrite);
+                return _lastRestore;
             }
-            catch (Exception ex)
+
+            if (_changedGpus.Count == 0)
             {
-                previousOk = false;
+                _lastRestore = new RestoreResult(true, true, false, false, null);
+                _restoreCompleted = true;
+                return _lastRestore;
+            }
+
+            bool previousOk = true;
+            bool autoFallback = false;
+            bool failed = false;
+            List<string> errors = [];
+
+            foreach (FanSnapshot snapshot in _snapshots)
+            {
+                if (!_changedGpus.Contains(snapshot.GpuIndex))
+                {
+                    continue;
+                }
+
+                if (!TryBuildRestoreControl(snapshot, out IReadOnlyList<CoolerControlEntry> toWrite, out string? mergeError))
+                {
+                    previousOk = false;
+                    failed = true;
+                    if (mergeError is not null)
+                    {
+                        errors.Add(mergeError);
+                    }
+
+                    continue;
+                }
+
                 try
                 {
-                    _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot.CoolerId));
-                    autoFallback = true;
+                    _backend.SetFanControl(snapshot.Handle, toWrite);
                 }
-                catch (Exception fallbackEx)
+                catch (Exception ex)
                 {
-                    failed = true;
-                    errors.Add(
-                        $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
+                    previousOk = false;
+                    try
+                    {
+                        _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot.CoolerId));
+                        autoFallback = true;
+                    }
+                    catch (Exception fallbackEx)
+                    {
+                        failed = true;
+                        errors.Add(
+                            $"GPU {snapshot.GpuIndex} control restore failed ({ex.Message}); auto fallback failed ({fallbackEx.Message}).");
+                    }
                 }
+
+                RestoreArbiters(snapshot, errors, ref failed);
             }
 
-            if (!snapshot.RestoreArbiters || snapshot.Arbiters is null)
-            {
-                continue;
-            }
-
-            try
-            {
-                _backend.SetFanArbitersControl(snapshot.Handle, snapshot.Arbiters);
-            }
-            catch (Exception ex)
-            {
-                failed = true;
-                errors.Add($"GPU {snapshot.GpuIndex} Fan Stop restore failed ({ex.Message}).");
-            }
+            _lastRestore = new RestoreResult(
+                Attempted: true,
+                PreviousPolicy: previousOk && !autoFallback && !failed,
+                AutoFallback: autoFallback && !failed,
+                Failed: failed,
+                Error: errors.Count == 0 ? null : string.Join(" ", errors));
+            _restoreCompleted = true;
+            return _lastRestore;
         }
-
-        _lastRestore = new RestoreResult(
-            Attempted: true,
-            PreviousPolicy: previousOk && !autoFallback && !failed,
-            AutoFallback: autoFallback && !failed,
-            Failed: failed,
-            Error: errors.Count == 0 ? null : string.Join(" ", errors));
-        return _lastRestore;
     }
 
     public void Dispose()
@@ -367,16 +426,44 @@ public sealed class FanControlSession : IDisposable
         _ = Restore();
     }
 
-    private IReadOnlyList<CoolerControlEntry> MergeControl(FanSnapshot snapshot)
+    private bool TryBuildRestoreControl(
+        FanSnapshot snapshot,
+        out IReadOnlyList<CoolerControlEntry> toWrite,
+        out string? error)
     {
         IReadOnlyList<CoolerControlEntry> live;
         try
         {
             live = _backend.GetFanControl(snapshot.Handle);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return snapshot.Control;
+            if (snapshot.CoolerId is not null)
+            {
+                toWrite = [];
+                error =
+                    $"GPU {snapshot.GpuIndex} live control read failed; skipped restore of cooler {snapshot.CoolerId.Value} to avoid overwriting other coolers ({ex.Message}).";
+                return false;
+            }
+
+            toWrite = snapshot.Control;
+            error = null;
+            return true;
+        }
+
+        if (live.Count == 0)
+        {
+            if (snapshot.CoolerId is not null)
+            {
+                toWrite = [];
+                error =
+                    $"GPU {snapshot.GpuIndex} live control is empty; skipped restore of cooler {snapshot.CoolerId.Value} to avoid overwriting other coolers.";
+                return false;
+            }
+
+            toWrite = snapshot.Control;
+            error = null;
+            return true;
         }
 
         List<CoolerControlEntry> merged = [];
@@ -392,7 +479,72 @@ public sealed class FanControlSession : IDisposable
             merged.Add(snap ?? entry);
         }
 
-        return merged.Count > 0 ? merged : snapshot.Control;
+        toWrite = merged;
+        error = null;
+        return true;
+    }
+
+    private void RestoreArbiters(FanSnapshot snapshot, List<string> errors, ref bool failed)
+    {
+        if (!snapshot.RestoreArbiters || snapshot.Arbiters is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<ArbiterControlEntry> toWrite;
+        try
+        {
+            IReadOnlyList<ArbiterControlEntry>? live = _backend.GetFanArbitersControl(snapshot.Handle);
+            if (snapshot.CoolerId is uint coolerId)
+            {
+                if (live is null || live.Count == 0)
+                {
+                    failed = true;
+                    errors.Add(
+                        $"GPU {snapshot.GpuIndex} live Fan Stop read failed; skipped arbiter restore of cooler {coolerId} to avoid overwriting other fans.");
+                    return;
+                }
+
+                toWrite = live
+                    .Select(entry =>
+                    {
+                        if (entry.Index != coolerId)
+                        {
+                            return entry;
+                        }
+
+                        ArbiterControlEntry? snap = snapshot.Arbiters.FirstOrDefault(a => a.Index == entry.Index);
+                        return snap ?? entry;
+                    })
+                    .ToArray();
+            }
+            else
+            {
+                toWrite = snapshot.Arbiters;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (snapshot.CoolerId is not null)
+            {
+                failed = true;
+                errors.Add(
+                    $"GPU {snapshot.GpuIndex} live Fan Stop read failed; skipped arbiter restore of cooler {snapshot.CoolerId.Value} to avoid overwriting other fans ({ex.Message}).");
+                return;
+            }
+
+            toWrite = snapshot.Arbiters;
+        }
+
+        try
+        {
+            _backend.SetFanArbitersControl(snapshot.Handle, toWrite);
+        }
+        catch (Exception ex)
+        {
+            failed = true;
+            errors.Add($"GPU {snapshot.GpuIndex} Fan Stop restore failed ({ex.Message}).");
+        }
     }
 
     private static IReadOnlyList<CoolerControlEntry> ToAuto(IReadOnlyList<CoolerControlEntry> entries, uint? coolerId)
