@@ -219,6 +219,7 @@ public sealed class FanControllerTests
         FakeNvApiBackend backend = new();
         backend.AddGpu(1);
         using NvFanController controller = new(backend);
+        _ = controller.SetDuty(70);
         using FanControlSession session = controller.BeginSession();
         _ = controller.SetDuty(55, session: session);
 
@@ -237,6 +238,12 @@ public sealed class FanControllerTests
         Assert.True(retried.AutoFallback);
         Assert.False(retried.PreviousPolicy);
         Assert.True(session.IsRestored);
+        Assert.All(controller.Status(0).Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.All(controller.Status(1).Gpus.Single().Fans, fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(70u, fan.DutyPercent);
+        });
     }
 
     [Fact]
@@ -244,6 +251,7 @@ public sealed class FanControllerTests
     {
         FakeNvApiBackend backend = new();
         using NvFanController controller = new(backend);
+        _ = controller.SetDuty(70);
         using FanControlSession session = controller.BeginSession(restoreArbiters: true);
         _ = controller.SetDuty(55, session: session);
         _ = controller.SetFanStop(false);
@@ -262,6 +270,11 @@ public sealed class FanControllerTests
         Assert.True(retried.PreviousPolicy);
         Assert.False(retried.AutoFallback);
         Assert.True(session.IsRestored);
+        Assert.All(controller.Status().Gpus.Single().Fans, fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(70u, fan.DutyPercent);
+        });
     }
 
     [Fact]
@@ -292,21 +305,26 @@ public sealed class FanControllerTests
     }
 
     [Fact]
-    public void SessionWriteFollowsCapturedHandleWhenEnumerationOrderChanges()
+    public void SessionRefusesWriteWhenLiveHandleDivergesFromCapture()
     {
         FakeNvApiBackend backend = new();
         backend.AddGpu(1);
         using NvFanController controller = new(backend);
         using FanControlSession session = controller.BeginSession(gpuIndex: 0);
         _ = controller.SetDuty(55, gpuIndex: 0, session: session);
+        int writes = backend.SetControlCalls;
         backend.SwapEnumerationHandles(0, 1);
-        _ = controller.SetDuty(60, gpuIndex: 0, session: session);
 
-        GpuSummary liveZero = controller.Status(0).Gpus.Single();
-        GpuSummary liveOne = controller.Status(1).Gpus.Single();
-        Assert.All(liveZero.Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
-        Assert.All(liveOne.Fans, fan => Assert.Equal(60u, fan.DutyPercent));
+        NvApiException ex = Assert.Throws<NvApiException>(
+            () => controller.SetDuty(60, gpuIndex: 0, session: session));
+        Assert.Contains("handle changed", ex.Message);
+        Assert.Equal(writes, backend.SetControlCalls);
 
+        // Index 0 now enumerates the GPU that was never written; index 1 is the captured one.
+        Assert.All(controller.Status(0).Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.All(controller.Status(1).Gpus.Single().Fans, fan => Assert.Equal(55u, fan.DutyPercent));
+
+        // Recovery still targets the captured handle, which is now enumerated at index 1.
         RestoreResult restored = session.Restore();
         Assert.True(restored.PreviousPolicy);
         Assert.All(controller.Status(1).Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));

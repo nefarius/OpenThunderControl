@@ -72,7 +72,8 @@ public sealed class NvFanController : IDisposable
         bool force = false,
         FanControlSession? session = null)
     {
-        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex, session);
+        IReadOnlyList<GpuHandleInfo> live = SelectLiveGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> gpus = session is null ? live : session.BindToCapturedHandles(live);
         Dictionary<int, IReadOnlyList<CoolerControlEntry>> planned = [];
         foreach (GpuHandleInfo gpu in gpus)
         {
@@ -88,7 +89,8 @@ public sealed class NvFanController : IDisposable
 
         if (session is not null)
         {
-            session.ExecuteWrite(this, gpus, coolerId, WriteOne);
+            // Pass the live enumeration so the session can refuse a handle that diverged from capture.
+            session.ExecuteWrite(this, live, coolerId, liveGpu => WriteOne(gpus.First(g => g.Index == liveGpu.Index)));
         }
         else
         {
