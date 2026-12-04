@@ -178,6 +178,120 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void SessionRestoreFailsWhenLiveListIsEmptyButCoolersWereCaptured()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55, session: session);
+        backend.RemoveCooler(1);
+        backend.RemoveCooler(2);
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.Failed);
+        Assert.False(session.IsRestored);
+        Assert.Contains("live control is empty", restored.Error);
+    }
+
+    [Fact]
+    public void FailedRestoreClosesSessionToNewDutyWrites()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(coolerId: 2);
+        _ = controller.SetDuty(55, coolerId: 2, session: session);
+        backend.FailGetFanControl = true;
+
+        Assert.True(session.Restore().Failed);
+        Assert.False(session.IsRestored);
+        Assert.True(session.WritesClosed);
+
+        backend.FailGetFanControl = false;
+        NvApiException ex = Assert.Throws<NvApiException>(
+            () => controller.SetDuty(60, coolerId: 2, session: session));
+        Assert.Contains("restore is in progress", ex.Message);
+        Assert.True(session.Restore().PreviousPolicy);
+    }
+
+    [Fact]
+    public void RetriedRestoreKeepsEarlierAutoFallbackOutcome()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55, session: session);
+
+        // GPU 0: restore fails, auto fallback succeeds. GPU 1: restore and fallback both fail.
+        backend.SetControlFailures.Enqueue(true);
+        backend.SetControlFailures.Enqueue(false);
+        backend.SetControlFailures.Enqueue(true);
+        backend.SetControlFailures.Enqueue(true);
+
+        RestoreResult first = session.Restore();
+        Assert.True(first.Failed);
+        Assert.False(session.IsRestored);
+
+        RestoreResult retried = session.Restore();
+        Assert.False(retried.Failed);
+        Assert.True(retried.AutoFallback);
+        Assert.False(retried.PreviousPolicy);
+        Assert.True(session.IsRestored);
+    }
+
+    [Fact]
+    public void RetriedRestoreClearsFallbackOnceThePreviousPolicyIsWritten()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(restoreArbiters: true);
+        _ = controller.SetDuty(55, session: session);
+        _ = controller.SetFanStop(false);
+
+        // Previous-policy write fails, auto fallback works; arbiter restore then fails.
+        backend.SetControlFailures.Enqueue(true);
+        backend.SetControlFailures.Enqueue(false);
+        backend.FailSetArbiters = true;
+
+        RestoreResult first = session.Restore();
+        Assert.True(first.Failed);
+        Assert.False(session.IsRestored);
+
+        backend.FailSetArbiters = false;
+        RestoreResult retried = session.Restore();
+        Assert.True(retried.PreviousPolicy);
+        Assert.False(retried.AutoFallback);
+        Assert.True(session.IsRestored);
+    }
+
+    [Fact]
+    public void SessionRejectsCoolerThatAppearedAfterCapture()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        backend.AddCooler(3);
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(50, session: session));
+        Assert.Contains("appeared after the fan session started", ex.Message);
+        Assert.Equal(0, backend.SetControlCalls);
+    }
+
+    [Fact]
+    public void StatusWithSessionUsesCapturedHandle()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        backend.TemperatureC = 40;
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession(gpuIndex: 0);
+        backend.SwapEnumerationHandles(0, 1);
+
+        Assert.Equal(40, controller.Status(0, session).Gpus.Single().TemperatureC);
+        Assert.Equal(52, controller.Status(0).Gpus.Single().TemperatureC);
+    }
+
+    [Fact]
     public void SessionWriteFollowsCapturedHandleWhenEnumerationOrderChanges()
     {
         FakeNvApiBackend backend = new();

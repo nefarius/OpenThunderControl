@@ -204,7 +204,7 @@ internal static class Program
             {
                 lock (fanGate)
                 {
-                    if (session.IsRestored)
+                    if (session.WritesClosed)
                     {
                         break;
                     }
@@ -267,7 +267,7 @@ internal static class Program
             StatusReport? report = null;
             lock (fanGate)
             {
-                if (session.IsRestored)
+                if (session.WritesClosed)
                 {
                     wrote = false;
                 }

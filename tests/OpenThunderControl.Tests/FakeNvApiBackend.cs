@@ -95,6 +95,17 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         _enumerated[b] = _enumerated[b] with { Handle = handleA };
     }
 
+    public Queue<bool> SetControlFailures { get; } = new();
+
+    public void AddCooler(uint coolerId)
+    {
+        GpuState state = Primary;
+        state.Info.Add(new CoolerInfoEntry(coolerId, 3000));
+        state.Status.Add(new CoolerStatusEntry(coolerId, 0, 30, 100, 0));
+        state.Control.Add(new CoolerControlEntry(coolerId, 0, FanControlMode.Auto));
+        state.Arbiters?.Add(new ArbiterControlEntry((byte)coolerId, true));
+    }
+
     public void RemoveCooler(uint coolerId)
     {
         GpuState state = Primary;
@@ -143,12 +154,17 @@ internal sealed class FakeNvApiBackend : INvApiBackend
             throw new NvApiException("GetFanControl failed.");
         }
 
-        return Gpu(gpu).Control;
+        return Gpu(gpu).Control.ToList();
     }
 
     public void SetFanControl(nint gpu, IReadOnlyList<CoolerControlEntry> entries)
     {
         SetControlCalls++;
+        if (SetControlFailures.Count > 0 && SetControlFailures.Dequeue())
+        {
+            throw new NvApiException("SetFanControl failed.");
+        }
+
         GpuState state = Gpu(gpu);
         state.Control = entries.ToList();
         state.Status = state.Status.Select(status =>
@@ -167,11 +183,18 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public IReadOnlyList<ArbiterControlEntry>? GetFanArbitersControl(nint gpu)
     {
-        return Gpu(gpu).Arbiters;
+        return Gpu(gpu).Arbiters?.ToList();
     }
+
+    public bool FailSetArbiters { get; set; }
 
     public void SetFanArbitersControl(nint gpu, IReadOnlyList<ArbiterControlEntry> entries)
     {
+        if (FailSetArbiters)
+        {
+            throw new NvApiException("SetFanArbitersControl failed.");
+        }
+
         Gpu(gpu).Arbiters = entries.ToList();
     }
 
