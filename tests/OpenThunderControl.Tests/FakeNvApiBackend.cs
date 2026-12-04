@@ -47,6 +47,10 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public bool FailGetFanControl { get; set; }
 
+    public bool FailStatusAfterWrite { get; set; }
+
+    private bool _statusBroken;
+
     public IReadOnlyList<ArbiterControlEntry>? Arbiters => Primary.Arbiters;
 
     public void AddGpu(int index, bool withCoolers = true)
@@ -144,6 +148,11 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public IReadOnlyList<CoolerStatusEntry> GetFanStatus(nint gpu)
     {
+        if (_statusBroken)
+        {
+            throw new NvApiException("GetFanStatus failed.");
+        }
+
         return Gpu(gpu).Status;
     }
 
@@ -167,6 +176,7 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
         GpuState state = Gpu(gpu);
         state.Control = entries.ToList();
+        _statusBroken |= FailStatusAfterWrite;
         state.Status = state.Status.Select(status =>
         {
             CoolerControlEntry? match = state.Control.FirstOrDefault(c => c.CoolerId == status.CoolerId);
@@ -188,9 +198,14 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public bool FailSetArbiters { get; set; }
 
+    public int FailSetArbitersOnCall { get; set; }
+
+    private int _setArbiterCalls;
+
     public void SetFanArbitersControl(nint gpu, IReadOnlyList<ArbiterControlEntry> entries)
     {
-        if (FailSetArbiters)
+        _setArbiterCalls++;
+        if (FailSetArbiters || _setArbiterCalls == FailSetArbitersOnCall)
         {
             throw new NvApiException("SetFanArbitersControl failed.");
         }

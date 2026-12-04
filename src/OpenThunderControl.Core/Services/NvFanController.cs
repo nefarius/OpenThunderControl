@@ -94,30 +94,17 @@ public sealed class NvFanController : IDisposable
         }
         else
         {
-            List<int> written = [];
-            foreach (GpuHandleInfo gpu in gpus)
-            {
-                try
-                {
-                    WriteOne(gpu);
-                }
-                catch (Exception ex) when (written.Count > 0)
-                {
-                    throw new NvApiException(
-                        $"GPU {gpu.Index} duty write failed ({ex.Message}); GPU(s) {string.Join(", ", written)} were already changed and stay in manual mode. Run 'otc auto' to revert.",
-                        ex);
-                }
-
-                written.Add(gpu.Index);
-            }
+            WriteEach(gpus, "duty write", "Run 'otc auto' to revert.", WriteOne);
         }
 
-        return Status(gpuIndex, session);
+        return StatusAfterWrite(gpuIndex, session);
     }
 
     public StatusReport SetAuto(int? gpuIndex = null, uint? coolerId = null)
     {
-        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        Dictionary<int, IReadOnlyList<CoolerControlEntry>> planned = [];
+        foreach (GpuHandleInfo gpu in gpus)
         {
             List<CoolerControlEntry> next = [];
             foreach (CoolerControlEntry entry in _backend.GetFanControl(gpu.Handle))
@@ -136,15 +123,22 @@ public sealed class NvFanController : IDisposable
                 throw new NvApiException($"GPU {gpu.Index} has no cooler {coolerId.Value}.");
             }
 
-            _backend.SetFanControl(gpu.Handle, next);
+            planned[gpu.Index] = next;
         }
 
-        return Status(gpuIndex);
+        WriteEach(
+            gpus,
+            "auto write",
+            "Re-run 'otc auto' to finish reverting.",
+            gpu => _backend.SetFanControl(gpu.Handle, planned[gpu.Index]));
+        return StatusAfterWrite(gpuIndex);
     }
 
     public StatusReport SetFanStop(bool enabled, int? gpuIndex = null, uint? coolerId = null)
     {
-        foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
+        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        Dictionary<int, IReadOnlyList<ArbiterControlEntry>> planned = [];
+        foreach (GpuHandleInfo gpu in gpus)
         {
             IReadOnlyList<ArbiterControlEntry>? current = _backend.GetFanArbitersControl(gpu.Handle);
             if (current is null)
@@ -170,10 +164,53 @@ public sealed class NvFanController : IDisposable
                 throw new NvApiException($"GPU {gpu.Index} has no fan-stop arbiter {coolerId.Value}.");
             }
 
-            _backend.SetFanArbitersControl(gpu.Handle, next);
+            planned[gpu.Index] = next;
         }
 
-        return Status(gpuIndex);
+        WriteEach(
+            gpus,
+            "Fan Stop write",
+            $"Re-run 'otc fan-stop {(enabled ? "on" : "off")}' to apply the same setting everywhere.",
+            gpu => _backend.SetFanArbitersControl(gpu.Handle, planned[gpu.Index]));
+        return StatusAfterWrite(gpuIndex);
+    }
+
+    private static void WriteEach(
+        IReadOnlyList<GpuHandleInfo> gpus,
+        string what,
+        string recoveryHint,
+        Action<GpuHandleInfo> write)
+    {
+        List<int> written = [];
+        foreach (GpuHandleInfo gpu in gpus)
+        {
+            try
+            {
+                write(gpu);
+            }
+            catch (Exception ex) when (written.Count > 0)
+            {
+                throw new NvApiException(
+                    $"GPU {gpu.Index} {what} failed ({ex.Message}); GPU(s) {string.Join(", ", written)} were already changed. {recoveryHint}",
+                    ex);
+            }
+
+            written.Add(gpu.Index);
+        }
+    }
+
+    private StatusReport StatusAfterWrite(int? gpuIndex, FanControlSession? session = null)
+    {
+        try
+        {
+            return Status(gpuIndex, session);
+        }
+        catch (Exception ex)
+        {
+            throw new NvApiException(
+                $"The fan change was applied, but reading status back failed ({ex.Message}).",
+                ex);
+        }
     }
 
     public IReadOnlyList<int> GetGpuIndexes(int? gpuIndex = null)

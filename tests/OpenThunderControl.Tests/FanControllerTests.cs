@@ -320,6 +320,56 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void AutoValidatesEveryGpuBeforeWriting()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1, withCoolers: false);
+        using NvFanController controller = new(backend);
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetAuto(coolerId: 2));
+        Assert.Contains("GPU 1 has no cooler 2", ex.Message);
+        Assert.Equal(0, backend.SetControlCalls);
+    }
+
+    [Fact]
+    public void FanStopValidatesEveryGpuBeforeWriting()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1, withCoolers: false);
+        using NvFanController controller = new(backend);
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetFanStop(false, coolerId: 1));
+        Assert.Contains("GPU 1 has no fan-stop arbiter 1", ex.Message);
+        Assert.NotNull(backend.Arbiters);
+        Assert.All(backend.Arbiters, a => Assert.True(a.FanStopEnabled));
+    }
+
+    [Fact]
+    public void FanStopPartialFailureHintIncludesRequestedState()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        backend.FailSetArbitersOnCall = 2;
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetFanStop(false));
+        Assert.Contains("GPU(s) 0 were already changed", ex.Message);
+        Assert.Contains("otc fan-stop off", ex.Message);
+    }
+
+    [Fact]
+    public void StatusReadFailureAfterWriteIsReportedAsApplied()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        backend.FailStatusAfterWrite = true;
+
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetDuty(55));
+        Assert.Contains("fan change was applied", ex.Message);
+        Assert.Equal(1, backend.SetControlCalls);
+    }
+
+    [Fact]
     public void SessionRefusesWriteWhenLiveHandleDivergesFromCapture()
     {
         FakeNvApiBackend backend = new();
