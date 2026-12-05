@@ -83,7 +83,29 @@ otc service uninstall
 
 `--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
 
-The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document. `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C or console close. Service stop and shutdown set the selected coolers back to automatic control, including level 0, even when this run did not rewrite a duty that was already manual. A clean stop reports exit code 0 and does not restart. `otc service stop` disables the service for 30 seconds, the longest restart delay, and then restores the start type it found, so a restart queued by an earlier failure cannot undo the stop. Stop and uninstall take the same lock for that whole update, so neither can save the other's temporary disabled state over a manual or disabled start type. If that command is killed during the wait, the service stays disabled until its previous start type is set again. A failed uninstall waits the same 30 seconds before restoring that start type. A failed stop reports a nonzero exit code. Recovery actions apply to that failure as well as to a crash only after Windows has been restarted; until that restart, Windows queues them for a process crash only. `otc service stop` and `otc service uninstall` refuse to continue when the service took the fans and automatic control is not confirmed. A later `otc auto` that leaves the selected coolers automatic lets the command continue. A startup failure that never took the fans still can be uninstalled. Restart actions are 5s, 15s, and 30s, and the failure counter resets after one day.
+### Curve
+
+- The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document.
+
+### Normal stop
+
+- `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C or console close.
+- Service stop and shutdown set the selected coolers back to automatic control, including level 0, even when this run did not rewrite a duty that was already manual.
+- A clean stop reports exit code 0 and does not restart. If deleting the restore marker fails after that restore, the marker stays and the service still reports exit code 0.
+
+### Interrupted commands
+
+- `otc service stop` disables the service for 30 seconds, the longest restart delay, and then restores the start type it found, so a restart queued by an earlier failure cannot undo the stop.
+- Install, stop, and uninstall take the same lock for the start-type update and for removing or replacing the installed files. One command cannot save another's temporary disabled state over a manual or disabled start type, and uninstall cannot delete a binary or config that a later install has already registered.
+- If stop is killed during the wait, the service stays disabled until its previous start type is set again.
+- A failed uninstall waits the same 30 seconds before restoring that start type.
+
+### Failed restoration
+
+- A failed stop reports a nonzero exit code. Restart actions are 5s, 15s, and 30s, and the failure counter resets after one day. Recovery actions apply to that failure as well as to a crash only after Windows has been restarted; until that restart, Windows queues them for a process crash only.
+- The service records the GPU and cooler when a fan session opens. Stop and uninstall confirm those saved targets. A later edit to `config.json` does not move or clear that obligation.
+- They refuse to continue while a recorded cooler is not automatic, when the marker cannot be read, and when the SCM registration was already removed but the marker remains. A later `otc auto` that leaves the recorded coolers automatic lets the command continue.
+- A startup failure that never opened a fan session still can be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
 
 `otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 

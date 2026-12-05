@@ -60,30 +60,33 @@ public static partial class WindowsServiceManager
                 "The OpenThunderControl config is not limited to SYSTEM and Administrators. Run 'otc service install --reset-config' or give SYSTEM and Administrators ownership and the only write access.");
         }
 
-        EnsureNotInstalled();
-        string binary = InstallBinary();
-        string image = $"\"{binary}\" service run --config \"{OtcPaths.ConfigPath}\"";
-
-        unsafe
+        WithServiceControl(() =>
         {
-            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
-            using CloseServiceHandleSafeHandle service = Create(manager, image);
-            try
-            {
-                Configure(service);
-                SeedConfig(seedConfigPath, resetConfig);
-            }
-            catch
-            {
-                TryDelete(service);
-                throw;
-            }
+            EnsureNotInstalled();
+            string binary = InstallBinary();
+            string image = $"\"{binary}\" service run --config \"{OtcPaths.ConfigPath}\"";
 
-            if (start)
+            unsafe
             {
-                Start(service);
+                using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
+                using CloseServiceHandleSafeHandle service = Create(manager, image);
+                try
+                {
+                    Configure(service);
+                    SeedConfig(seedConfigPath, resetConfig);
+                }
+                catch
+                {
+                    TryDelete(service);
+                    throw;
+                }
+
+                if (start)
+                {
+                    Start(service);
+                }
             }
-        }
+        });
     }
 
     public static void Uninstall(bool purge)
@@ -122,14 +125,18 @@ public static partial class WindowsServiceManager
                         }
                     }
                 }
+                else
+                {
+                    EnsurePendingRestoreSettled();
+                }
+            }
+
+            RemoveInstalledBinary();
+            if (purge && Directory.Exists(OtcPaths.DataDirectory))
+            {
+                Directory.Delete(OtcPaths.DataDirectory, recursive: true);
             }
         });
-
-        RemoveInstalledBinary();
-        if (purge && Directory.Exists(OtcPaths.DataDirectory))
-        {
-            Directory.Delete(OtcPaths.DataDirectory, recursive: true);
-        }
     }
 
     public static void Start()
@@ -417,14 +424,7 @@ public static partial class WindowsServiceManager
             string state = StateName(process);
             if (state == "stopped")
             {
-                if (FanRestorePending.NeedsConfirmation(process.dwWin32ExitCode, FanRestorePending.IsSet())
-                    && !AutomaticControlIsConfirmed())
-                {
-                    throw new NvApiException(
-                        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
-                }
-
-                FanRestorePending.Clear();
+                EnsurePendingRestoreSettled(process.dwWin32ExitCode);
                 return;
             }
 
@@ -541,7 +541,7 @@ public static partial class WindowsServiceManager
             if (!held)
             {
                 throw new NvApiException(
-                    "Another OpenThunderControl service stop or uninstall is still updating the service start type.");
+                    "Another OpenThunderControl service install, stop, or uninstall is still updating the service.");
             }
 
             action();
@@ -573,8 +573,48 @@ public static partial class WindowsServiceManager
         return MutexAcl.Create(false, @"Global\OpenThunderControl.ServiceControl", out _, security);
     }
 
-    private static bool AutomaticControlIsConfirmed()
+    private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
     {
+        MarkerRead marker = FanRestorePending.Read();
+        if (marker.Status == MarkerStatus.Unknown)
+        {
+            throw new NvApiException(
+                "Fan restoration could not be verified because the pending marker could not be read.");
+        }
+
+        bool pending = marker.Status == MarkerStatus.Present;
+        if (!FanRestorePending.NeedsConfirmation(win32ExitCode, pending))
+        {
+            return;
+        }
+
+        if (!pending || !AutomaticControlIsConfirmed(marker.Targets))
+        {
+            throw new NvApiException(
+                "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+        }
+
+        FanRestorePending.Clear();
+    }
+
+    internal static void TryClearConfirmedMarker()
+    {
+        MarkerRead marker = FanRestorePending.Read();
+        if (marker.Status != MarkerStatus.Present || !AutomaticControlIsConfirmed(marker.Targets))
+        {
+            return;
+        }
+
+        FanRestorePending.Clear();
+    }
+
+    private static bool AutomaticControlIsConfirmed(IReadOnlyList<PendingTarget> targets)
+    {
+        if (targets.Count == 0)
+        {
+            return false;
+        }
+
         using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
         if (gate is null)
         {
@@ -583,36 +623,35 @@ public static partial class WindowsServiceManager
 
         try
         {
-            int? gpuIndex = null;
-            uint? coolerId = null;
-            if (File.Exists(OtcPaths.ConfigPath))
-            {
-                ServiceConfig config = ServiceConfig.Load(OtcPaths.ConfigPath);
-                gpuIndex = config.GpuIndex;
-                coolerId = config.CoolerId;
-            }
-
             using NvFanController controller = new();
-            StatusReport report = controller.Status(gpuIndex);
-            bool any = false;
-            foreach (GpuSummary gpu in report.Gpus)
+            foreach (PendingTarget target in targets)
             {
-                foreach (FanChannelState fan in gpu.Fans)
+                StatusReport report = controller.Status(target.GpuIndex);
+                bool any = false;
+                foreach (GpuSummary gpu in report.Gpus)
                 {
-                    if (coolerId is uint selected && fan.CoolerId != selected)
+                    foreach (FanChannelState fan in gpu.Fans)
                     {
-                        continue;
-                    }
+                        if (target.CoolerId is uint selected && fan.CoolerId != selected)
+                        {
+                            continue;
+                        }
 
-                    any = true;
-                    if (fan.Mode != FanControlMode.Auto)
-                    {
-                        return false;
+                        any = true;
+                        if (fan.Mode != FanControlMode.Auto)
+                        {
+                            return false;
+                        }
                     }
+                }
+
+                if (!any)
+                {
+                    return false;
                 }
             }
 
-            return any;
+            return true;
         }
         catch (Exception)
         {
@@ -979,7 +1018,10 @@ public static class WindowsServiceHost
                 WindowsServiceManager.RequireTrustedConfig();
                 ServiceConfig config = ServiceConfig.Load(s_configPath ?? OtcPaths.ConfigPath);
                 RollingFileLogger logger = new(OtcPaths.LogPath);
-                FanControlRunner runner = new(() => new NvFanController(), message => LogBestEffort(logger, message));
+                FanControlRunner runner = new(
+                    () => new NvFanController(),
+                    message => LogBestEffort(logger, message),
+                    onSessionStarted: () => FanRestorePending.Mark(config.GpuIndex, config.CoolerId));
                 while (!s_cancel.IsCancellationRequested)
                 {
                     using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(1));
@@ -989,7 +1031,6 @@ public static class WindowsServiceHost
                         continue;
                     }
 
-                    FanRestorePending.Mark();
                     try
                     {
                         runner.Run(config, s_cancel.Token, restoreAutomatic: true);
@@ -998,13 +1039,16 @@ public static class WindowsServiceHost
                     {
                         throw;
                     }
-                    catch
+
+                    try
                     {
-                        FanRestorePending.Clear();
-                        throw;
+                        WindowsServiceManager.TryClearConfirmedMarker();
+                    }
+                    catch (Exception ex)
+                    {
+                        LogBestEffort(logger, $"The fan restore marker could not be removed ({ex.Message}).");
                     }
 
-                    FanRestorePending.Clear();
                     break;
                 }
             }
