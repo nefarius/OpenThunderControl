@@ -90,7 +90,7 @@ public sealed class FanWriterLock : IDisposable
         MutexSecurity security = new();
         security.AddAccessRule(new MutexAccessRule(
             new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-            MutexRights.FullControl,
+            MutexRights.Synchronize | MutexRights.Modify,
             AccessControlType.Allow));
         try
         {

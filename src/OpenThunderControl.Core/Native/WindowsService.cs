@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Principal;
 
 using OpenThunderControl.Models;
@@ -53,6 +54,12 @@ public static partial class WindowsServiceManager
             throw new FileNotFoundException($"Service config '{seedConfigPath}' was not found.", seedConfigPath);
         }
 
+        if (ExistingConfigIsUntrusted() && !resetConfig)
+        {
+            throw new NvApiException(
+                "The OpenThunderControl config is writable by a non-administrator. Run 'otc service install --reset-config' or restrict the ProgramData directory to SYSTEM and Administrators.");
+        }
+
         EnsureNotInstalled();
         string binary = InstallBinary();
         string image = $"\"{binary}\" service run --config \"{OtcPaths.ConfigPath}\"";
@@ -88,23 +95,28 @@ public static partial class WindowsServiceManager
             using CloseServiceHandleSafeHandle service = Open(manager, ServiceAllAccess, missingOk: true);
             if (!service.IsInvalid)
             {
+                SERVICE_START_TYPE previous = ReadStartType(service);
                 SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
+                bool removed = false;
                 try
                 {
                     StopAndWait(service);
-                }
-                catch
-                {
-                    SetStartType(service, SERVICE_START_TYPE.SERVICE_AUTO_START);
-                    throw;
-                }
-
-                if (!PInvoke.DeleteService(service))
-                {
-                    int error = Marshal.GetLastPInvokeError();
-                    if (error != 1072)
+                    if (!PInvoke.DeleteService(service))
                     {
-                        throw new Win32Exception(error);
+                        int error = Marshal.GetLastPInvokeError();
+                        if (error != 1072)
+                        {
+                            throw new Win32Exception(error);
+                        }
+                    }
+
+                    removed = true;
+                }
+                finally
+                {
+                    if (!removed)
+                    {
+                        RestoreStartType(service, previous);
                     }
                 }
             }
@@ -136,8 +148,9 @@ public static partial class WindowsServiceManager
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
             using CloseServiceHandleSafeHandle service = Open(
                 manager,
-                ServiceStop | ServiceQueryStatus | ServiceChangeConfig,
+                ServiceStop | ServiceQueryStatus | ServiceQueryConfig | ServiceChangeConfig,
                 missingOk: false);
+            SERVICE_START_TYPE previous = ReadStartType(service);
             SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
             try
             {
@@ -145,10 +158,7 @@ public static partial class WindowsServiceManager
             }
             finally
             {
-                // A restart queued by an earlier failure still fires unless the service
-                // stays disabled until that delay has passed.
-                Thread.Sleep(TimeSpan.FromSeconds(RecoveryQuietSeconds));
-                SetStartType(service, SERVICE_START_TYPE.SERVICE_AUTO_START);
+                RestoreStartType(service, previous);
             }
         }
     }
@@ -411,6 +421,30 @@ public static partial class WindowsServiceManager
         return ((QUERY_SERVICE_CONFIGW*)buffer)->lpBinaryPathName.ToString();
     }
 
+    private static unsafe SERVICE_START_TYPE ReadStartType(CloseServiceHandleSafeHandle service)
+    {
+        if (!PInvoke.QueryServiceConfig(service, null, 0, out uint needed) && needed == 0)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        byte* buffer = stackalloc byte[(int)needed];
+        if (!PInvoke.QueryServiceConfig(service, (QUERY_SERVICE_CONFIGW*)buffer, needed, out _))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        return ((QUERY_SERVICE_CONFIGW*)buffer)->dwStartType;
+    }
+
+    private static void RestoreStartType(CloseServiceHandleSafeHandle service, SERVICE_START_TYPE startType)
+    {
+        // A restart queued by an earlier failure still fires unless the service
+        // stays disabled until that delay has passed.
+        Thread.Sleep(TimeSpan.FromSeconds(RecoveryQuietSeconds));
+        SetStartType(service, startType);
+    }
+
     private static unsafe CloseServiceHandleSafeHandle Open(CloseServiceHandleSafeHandle manager, uint access, bool missingOk)
     {
         CloseServiceHandleSafeHandle service = PInvoke.OpenService(manager, ServiceName, access);
@@ -476,6 +510,7 @@ public static partial class WindowsServiceManager
     private static string SeedConfig(string? seedConfigPath, bool resetConfig)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
+        GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
         if (!File.Exists(OtcPaths.ConfigPath) || resetConfig)
         {
             if (!string.IsNullOrWhiteSpace(seedConfigPath))
@@ -494,7 +529,87 @@ public static partial class WindowsServiceManager
             }
         }
 
+        if (File.Exists(OtcPaths.ConfigPath))
+        {
+            GrantAdministratorsAndSystem(OtcPaths.ConfigPath, directory: false);
+        }
+
         return OtcPaths.ConfigPath;
+    }
+
+    internal static void RequireTrustedConfig()
+    {
+        if (File.Exists(OtcPaths.ConfigPath) && (AllowsUntrustedWrite(OtcPaths.ConfigPath, directory: false)
+            || (Directory.Exists(OtcPaths.DataDirectory) && AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true))))
+        {
+            throw new NvApiException(
+                "The OpenThunderControl config is writable by a non-administrator. The service will not apply it.");
+        }
+    }
+
+    private static bool ExistingConfigIsUntrusted()
+    {
+        return File.Exists(OtcPaths.ConfigPath)
+            && (AllowsUntrustedWrite(OtcPaths.ConfigPath, directory: false)
+                || AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true));
+    }
+
+    private static bool AllowsUntrustedWrite(string path, bool directory)
+    {
+        FileSystemSecurity security = directory
+            ? new DirectoryInfo(path).GetAccessControl()
+            : new FileInfo(path).GetAccessControl();
+        const FileSystemRights dangerous = FileSystemRights.Write
+            | FileSystemRights.Modify
+            | FileSystemRights.FullControl
+            | FileSystemRights.Delete
+            | FileSystemRights.ChangePermissions
+            | FileSystemRights.TakeOwnership
+            | FileSystemRights.DeleteSubdirectoriesAndFiles;
+        foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow || (rule.FileSystemRights & dangerous) == 0)
+            {
+                continue;
+            }
+
+            if (rule.IdentityReference is SecurityIdentifier sid
+                && (sid.IsWellKnown(WellKnownSidType.WorldSid)
+                    || sid.IsWellKnown(WellKnownSidType.BuiltinUsersSid)
+                    || sid.IsWellKnown(WellKnownSidType.AuthenticatedUserSid)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void GrantAdministratorsAndSystem(string path, bool directory)
+    {
+        InheritanceFlags inherit = directory
+            ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
+            : InheritanceFlags.None;
+        FileSystemSecurity security = directory ? new DirectorySecurity() : new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(principal, null),
+                FileSystemRights.FullControl,
+                inherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        }
+
+        if (directory)
+        {
+            new DirectoryInfo(path).SetAccessControl((DirectorySecurity)security);
+        }
+        else
+        {
+            new FileInfo(path).SetAccessControl((FileSecurity)security);
+        }
     }
 
     private static void RemoveInstalledBinary()
@@ -527,9 +642,8 @@ public static partial class WindowsServiceManager
             UseShellExecute = false,
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        cleanup.ArgumentList.Add("/c");
-        cleanup.ArgumentList.Add(
-            $"ping -n 3 127.0.0.1 >nul & del /f /q \"{retired}\" & rmdir \"{OtcPaths.InstallDirectory}\"");
+        cleanup.Arguments =
+            $"/d /s /c \"ping -n 3 127.0.0.1 >nul & del /f /q \"{retired}\" & rmdir \"{OtcPaths.InstallDirectory}\"\"";
         _ = Process.Start(cleanup);
     }
 
@@ -659,6 +773,7 @@ public static class WindowsServiceHost
         {
             try
             {
+                WindowsServiceManager.RequireTrustedConfig();
                 ServiceConfig config = ServiceConfig.Load(s_configPath ?? OtcPaths.ConfigPath);
                 RollingFileLogger logger = new(OtcPaths.LogPath);
                 FanControlRunner runner = new(() => new NvFanController(), message => LogBestEffort(logger, message));
