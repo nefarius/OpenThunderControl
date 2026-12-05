@@ -20,7 +20,7 @@ public sealed record ServiceConfig
 
     public static ServiceConfig Default() => new();
 
-    public static ServiceConfig Load(string path)
+    public static ServiceConfig Load(string path, Action? beforeRead = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         if (!File.Exists(path))
@@ -28,6 +28,7 @@ public sealed record ServiceConfig
             return Default();
         }
 
+        beforeRead?.Invoke();
         string json = File.ReadAllText(path);
         ServiceConfig config = JsonSerializer.Deserialize(json, OtcJsonContext.Default.ServiceConfig)
             ?? throw new JsonException($"Failed to parse service config '{path}'.");

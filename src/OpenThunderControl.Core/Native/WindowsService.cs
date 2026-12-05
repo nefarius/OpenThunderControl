@@ -676,15 +676,26 @@ public static partial class WindowsServiceManager
         }
     }
 
-    internal static void TryClearConfirmedMarker()
+    internal static bool TryClearConfirmedMarker()
     {
         MarkerRead marker = FanRestorePending.Read();
-        if (marker.Status != MarkerStatus.Present || !AutomaticControlIsConfirmed(marker.Targets))
+        if (marker.Status == MarkerStatus.Unknown)
         {
-            return;
+            return false;
+        }
+
+        if (marker.Status != MarkerStatus.Present)
+        {
+            return true;
+        }
+
+        if (!AutomaticControlIsConfirmed(marker.Targets))
+        {
+            return false;
         }
 
         FanRestorePending.Clear();
+        return true;
     }
 
     private static bool AutomaticControlIsConfirmed(IReadOnlyList<PendingTarget> targets)
@@ -808,10 +819,14 @@ public static partial class WindowsServiceManager
         return OtcPaths.ConfigPath;
     }
 
-    internal static void RequireTrustedConfig()
+    internal static void RequireTrustedConfig(string? configPath = null)
     {
-        if (File.Exists(OtcPaths.ConfigPath) && (AllowsUntrustedWrite(OtcPaths.ConfigPath, directory: false)
-            || (Directory.Exists(OtcPaths.DataDirectory) && AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true))))
+        string path = string.IsNullOrWhiteSpace(configPath) ? OtcPaths.ConfigPath : configPath;
+        string? directory = Path.GetDirectoryName(path);
+        if ((File.Exists(path) && AllowsUntrustedWrite(path, directory: false))
+            || (!string.IsNullOrEmpty(directory)
+                && Directory.Exists(directory)
+                && AllowsUntrustedWrite(directory, directory: true)))
         {
             throw new NvApiException(
                 "The OpenThunderControl config is not limited to SYSTEM and Administrators. The service will not apply it.");
@@ -1056,12 +1071,16 @@ public static class WindowsServiceHost
         SetState(StartPending, 0, 3000);
         s_cancel = new CancellationTokenSource();
         uint exitCode = 0;
+        bool markerConfirmed = true;
         Thread worker = new(() =>
         {
             try
             {
-                WindowsServiceManager.RequireTrustedConfig();
-                ServiceConfig config = ServiceConfig.Load(s_configPath ?? OtcPaths.ConfigPath);
+                string configPath = s_configPath ?? OtcPaths.ConfigPath;
+                WindowsServiceManager.RequireTrustedConfig(configPath);
+                ServiceConfig config = ServiceConfig.Load(
+                    configPath,
+                    () => WindowsServiceManager.RequireTrustedConfig(configPath));
                 RollingFileLogger logger = new(OtcPaths.LogPath);
                 FanControlRunner runner = new(
                     () => new NvFanController(),
@@ -1085,21 +1104,30 @@ public static class WindowsServiceHost
                         throw;
                     }
 
-                    try
-                    {
-                        WindowsServiceManager.TryClearConfirmedMarker();
-                    }
-                    catch (Exception ex)
-                    {
-                        LogBestEffort(logger, $"The fan restore marker could not be removed ({ex.Message}).");
-                    }
-
                     break;
+                }
+
+                try
+                {
+                    markerConfirmed = WindowsServiceManager.TryClearConfirmedMarker();
+                }
+                catch (Exception ex)
+                {
+                    LogBestEffort(logger, $"The fan restore marker could not be removed ({ex.Message}).");
                 }
             }
             catch (OperationCanceledException)
             {
-                // A stop or shutdown request ends in SERVICE_STOPPED with exit code 0.
+                try
+                {
+                    markerConfirmed = WindowsServiceManager.TryClearConfirmedMarker();
+                }
+                catch (Exception ex)
+                {
+                    LogBestEffort(
+                        new RollingFileLogger(OtcPaths.LogPath),
+                        $"The fan restore marker could not be removed ({ex.Message}).");
+                }
             }
             catch (FanRestoreException ex)
             {
@@ -1121,7 +1149,7 @@ public static class WindowsServiceHost
         worker.Join();
         s_cancel.Dispose();
         s_cancel = null;
-        SetState(Stopped, 0, 0, exitCode);
+        SetState(Stopped, 0, 0, FanRestorePending.StopExitCode(exitCode, markerConfirmed));
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]

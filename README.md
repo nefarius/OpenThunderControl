@@ -91,7 +91,7 @@ otc service uninstall
 
 - `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C or console close.
 - Service stop and shutdown set the selected coolers back to automatic control, including level 0, even when this run did not rewrite a duty that was already manual.
-- A clean stop reports exit code 0 and does not restart. If deleting the restore marker fails after that restore, the marker stays and the service still reports exit code 0.
+- A clean stop reports exit code 0 and does not restart. A stop that leaves the pending marker because automatic control was not confirmed reports exit code 1, including a stop requested directly from the Service Control Manager. If deleting the restore marker fails after that confirmation, the marker stays and the service still reports exit code 0.
 
 ### Interrupted commands
 

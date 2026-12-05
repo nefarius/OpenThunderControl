@@ -32,6 +32,16 @@ internal static class FanRestorePending
 {
     private static string MarkerPath => Path.Combine(OtcPaths.DataDirectory, "fan-restore.pending");
 
+    internal static uint StopExitCode(uint workerExitCode, bool markerConfirmed)
+    {
+        if (workerExitCode == 0 && !markerConfirmed)
+        {
+            return 1;
+        }
+
+        return workerExitCode;
+    }
+
     public static bool NeedsConfirmation(uint win32ExitCode, bool pending)
     {
         return win32ExitCode == 1 || pending;
