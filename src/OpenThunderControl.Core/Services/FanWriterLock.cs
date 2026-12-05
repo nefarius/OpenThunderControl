@@ -1,3 +1,7 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+
 namespace OpenThunderControl.Services;
 
 public sealed class FanWriterLock : IDisposable
@@ -6,7 +10,6 @@ public sealed class FanWriterLock : IDisposable
         "Another OpenThunderControl process already owns the fans. Stop the service or the running floor, curve, or run command before changing fan policy.";
 
     private const string GlobalName = @"Global\OpenThunderControl.FanWriter";
-    private const string LocalName = @"Local\OpenThunderControl.FanWriter";
     private const string PortableName = "OpenThunderControl.FanWriter";
 
     private readonly Mutex _mutex;
@@ -78,13 +81,26 @@ public sealed class FanWriterLock : IDisposable
             return new Mutex(false, PortableName);
         }
 
+        return OpenGlobalMutex();
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static Mutex OpenGlobalMutex()
+    {
+        MutexSecurity security = new();
+        security.AddAccessRule(new MutexAccessRule(
+            new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            MutexRights.FullControl,
+            AccessControlType.Allow));
         try
         {
-            return new Mutex(false, GlobalName);
+            return MutexAcl.Create(false, GlobalName, out _, security);
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            return new Mutex(false, LocalName);
+            throw new NvApiException(
+                "Cannot open the machine-wide OpenThunderControl fan writer lock.",
+                ex);
         }
     }
 }

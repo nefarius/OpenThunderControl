@@ -18,7 +18,7 @@ public sealed class FanControlRunner
         _wait = wait;
     }
 
-    public void Run(ServiceConfig config, CancellationToken cancellationToken)
+    public void Run(ServiceConfig config, CancellationToken cancellationToken, bool restoreAutomatic = false)
     {
         ServiceConfig.Validate(config);
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(config.StartupRetrySeconds);
@@ -28,10 +28,14 @@ public sealed class FanControlRunner
             try
             {
                 using NvFanController controller = _createController();
-                RunAttached(controller, config, cancellationToken);
+                RunAttached(controller, config, cancellationToken, restoreAutomatic);
                 return;
             }
             catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (FanRestoreException)
             {
                 throw;
             }
@@ -52,7 +56,11 @@ public sealed class FanControlRunner
         }
     }
 
-    private void RunAttached(NvFanController controller, ServiceConfig config, CancellationToken cancellationToken)
+    private void RunAttached(
+        NvFanController controller,
+        ServiceConfig config,
+        CancellationToken cancellationToken,
+        bool restoreAutomatic)
     {
         using FanControlSession session = controller.BeginSession(
             config.GpuIndex,
@@ -68,6 +76,7 @@ public sealed class FanControlRunner
 
             IReadOnlyList<int> gpuIndexes = controller.GetGpuIndexes(config.GpuIndex);
             int[] previous = Enumerable.Repeat(-1, gpuIndexes.Count).ToArray();
+            DateTimeOffset?[] failingSince = new DateTimeOffset?[gpuIndexes.Count];
             int intervalMs = Math.Max(500, config.IntervalSeconds * 1000);
             while (!cancellationToken.IsCancellationRequested && !session.WritesClosed)
             {
@@ -100,10 +109,16 @@ public sealed class FanControlRunner
                         }
 
                         previous[i] = duty;
+                        failingSince[i] = null;
                     }
                     catch (NvApiException ex)
                     {
+                        failingSince[i] ??= DateTimeOffset.UtcNow;
                         _log?.Invoke($"GPU {gpuIndex} fan update failed ({ex.Message}); retrying on the next interval.");
+                        if (DateTimeOffset.UtcNow - failingSince[i]!.Value >= TimeSpan.FromSeconds(config.StartupRetrySeconds))
+                        {
+                            throw;
+                        }
                     }
                 }
 
@@ -115,14 +130,21 @@ public sealed class FanControlRunner
         }
         finally
         {
-            RestoreResult result = session.Restore();
+            RestoreResult result = session.Restore(restoreAutomatic);
             if (result.Failed)
             {
                 _log?.Invoke(result.Error is string error ? $"Fan restore failed: {error}" : "Fan restore failed.");
-                throw new NvApiException(result.Error ?? "Fan restore failed.");
+                throw new FanRestoreException(result.Error ?? "Fan restore failed.");
             }
 
-            if (result.AutoFallback)
+            if (restoreAutomatic)
+            {
+                if (result.AutoFallback)
+                {
+                    _log?.Invoke("Restored automatic fan control.");
+                }
+            }
+            else if (result.AutoFallback)
             {
                 _log?.Invoke("Previous fan policy restore failed; fell back to automatic control.");
             }
@@ -141,5 +163,13 @@ public sealed class FanControlRunner
         }
 
         return cancellationToken.WaitHandle.WaitOne(delay);
+    }
+}
+
+internal sealed class FanRestoreException : NvApiException
+{
+    public FanRestoreException(string message)
+        : base(message)
+    {
     }
 }

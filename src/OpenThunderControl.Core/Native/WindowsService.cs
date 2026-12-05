@@ -15,7 +15,7 @@ using Windows.Win32.System.Services;
 namespace OpenThunderControl.Native;
 
 [SupportedOSPlatform("windows5.1.2600")]
-public static class WindowsServiceManager
+public static partial class WindowsServiceManager
 {
     public const string ServiceName = "OpenThunderControl";
     public const string DisplayName = "OpenThunderControl Fan Controller";
@@ -27,23 +27,51 @@ public static class WindowsServiceManager
     private const uint ServiceQueryConfig = 0x0001;
     private const uint ServiceStart = 0x0010;
     private const uint ServiceStop = 0x0020;
+    private const uint ServiceChangeConfig = 0x0002;
+    private const uint ServiceNoChange = 0xFFFFFFFFu;
+    private const int RecoveryQuietSeconds = 30;
 
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorServiceExists = 1073;
     private const int ErrorAccessDenied = 5;
+    private const int ErrorServiceNotActive = 1062;
+    private const int ErrorInvalidServiceControl = 1052;
+    private const int ErrorServiceCannotAcceptCtrl = 1061;
+    private const uint ServiceControlStop = 0x1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceFailureActionsFlag
+    {
+        public int fFailureActionsOnNonCrashFailures;
+    }
 
     public static void Install(string? seedConfigPath, bool start, bool resetConfig)
     {
         RequireElevated();
+        if (!string.IsNullOrWhiteSpace(seedConfigPath) && !File.Exists(seedConfigPath))
+        {
+            throw new FileNotFoundException($"Service config '{seedConfigPath}' was not found.", seedConfigPath);
+        }
+
+        EnsureNotInstalled();
         string binary = InstallBinary();
-        string configPath = SeedConfig(seedConfigPath, resetConfig);
-        string image = $"\"{binary}\" service run --config \"{configPath}\"";
+        string image = $"\"{binary}\" service run --config \"{OtcPaths.ConfigPath}\"";
 
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
             using CloseServiceHandleSafeHandle service = Create(manager, image);
-            Configure(service);
+            try
+            {
+                Configure(service);
+                SeedConfig(seedConfigPath, resetConfig);
+            }
+            catch
+            {
+                TryDelete(service);
+                throw;
+            }
+
             if (start)
             {
                 Start(service);
@@ -60,7 +88,17 @@ public static class WindowsServiceManager
             using CloseServiceHandleSafeHandle service = Open(manager, ServiceAllAccess, missingOk: true);
             if (!service.IsInvalid)
             {
-                StopAndWait(service);
+                SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
+                try
+                {
+                    StopAndWait(service);
+                }
+                catch
+                {
+                    SetStartType(service, SERVICE_START_TYPE.SERVICE_AUTO_START);
+                    throw;
+                }
+
                 if (!PInvoke.DeleteService(service))
                 {
                     int error = Marshal.GetLastPInvokeError();
@@ -96,8 +134,22 @@ public static class WindowsServiceManager
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
-            using CloseServiceHandleSafeHandle service = Open(manager, ServiceStop | ServiceQueryStatus, missingOk: false);
-            StopAndWait(service);
+            using CloseServiceHandleSafeHandle service = Open(
+                manager,
+                ServiceStop | ServiceQueryStatus | ServiceChangeConfig,
+                missingOk: false);
+            SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
+            try
+            {
+                StopAndWait(service);
+            }
+            finally
+            {
+                // A restart queued by an earlier failure still fires unless the service
+                // stays disabled until that delay has passed.
+                Thread.Sleep(TimeSpan.FromSeconds(RecoveryQuietSeconds));
+                SetStartType(service, SERVICE_START_TYPE.SERVICE_AUTO_START);
+            }
         }
     }
 
@@ -202,6 +254,12 @@ public static class WindowsServiceManager
         {
             throw new Win32Exception(Marshal.GetLastPInvokeError());
         }
+
+        ServiceFailureActionsFlag failureFlag = new() { fFailureActionsOnNonCrashFailures = 1 };
+        if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
     }
 
     private static unsafe void Start(CloseServiceHandleSafeHandle service)
@@ -218,23 +276,86 @@ public static class WindowsServiceManager
         }
     }
 
-    private static unsafe void StopAndWait(CloseServiceHandleSafeHandle service)
+    [LibraryImport("ADVAPI32.dll", EntryPoint = "ChangeServiceConfigW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int ChangeServiceConfigW(
+        nint hService,
+        uint dwServiceType,
+        uint dwStartType,
+        uint dwErrorControl,
+        nint lpBinaryPathName,
+        nint lpLoadOrderGroup,
+        nint lpdwTagId,
+        nint lpDependencies,
+        nint lpServiceStartName,
+        nint lpPassword,
+        nint lpDisplayName);
+
+    private static void SetStartType(CloseServiceHandleSafeHandle service, SERVICE_START_TYPE startType)
     {
-        if (!PInvoke.ControlService(service, 0x1, out SERVICE_STATUS _))
+        bool added = false;
+        try
         {
-            int error = Marshal.GetLastPInvokeError();
-            if (error is not (1062 or 1052))
+            service.DangerousAddRef(ref added);
+            if (ChangeServiceConfigW(
+                    service.DangerousGetHandle(),
+                    ServiceNoChange,
+                    (uint)startType,
+                    ServiceNoChange,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0) == 0)
             {
-                throw new Win32Exception(error);
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
         }
+        finally
+        {
+            if (added)
+            {
+                service.DangerousRelease();
+            }
+        }
+    }
 
+    private static unsafe void StopAndWait(CloseServiceHandleSafeHandle service)
+    {
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(30);
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (ReadState(service) == "stopped")
+            SERVICE_STATUS_PROCESS process = ReadProcess(service);
+            string state = StateName(process);
+            if (state == "stopped")
             {
+                if (process.dwWin32ExitCode == 1)
+                {
+                    throw new NvApiException(
+                        "The OpenThunderControl service stopped before automatic fan control was confirmed.");
+                }
+
                 return;
+            }
+
+            if (state == "stop pending")
+            {
+                Thread.Sleep(200);
+                continue;
+            }
+
+            if (!PInvoke.ControlService(service, ServiceControlStop, out SERVICE_STATUS _))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error is ErrorServiceNotActive or ErrorInvalidServiceControl or ErrorServiceCannotAcceptCtrl)
+                {
+                    Thread.Sleep(200);
+                    continue;
+                }
+
+                throw new Win32Exception(error);
             }
 
             Thread.Sleep(200);
@@ -245,14 +366,11 @@ public static class WindowsServiceManager
 
     private static unsafe string ReadState(CloseServiceHandleSafeHandle service)
     {
-        Span<byte> buffer = stackalloc byte[Marshal.SizeOf<SERVICE_STATUS_PROCESS>()];
-        if (!PInvoke.QueryServiceStatusEx(service, SC_STATUS_TYPE.SC_STATUS_PROCESS_INFO, buffer, out _))
-        {
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        }
+        return StateName(ReadProcess(service));
+    }
 
-        SERVICE_STATUS_PROCESS process = MemoryMarshal.Read<SERVICE_STATUS_PROCESS>(buffer);
-
+    private static string StateName(SERVICE_STATUS_PROCESS process)
+    {
         return process.dwCurrentState switch
         {
             SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED => "stopped",
@@ -264,6 +382,17 @@ public static class WindowsServiceManager
             SERVICE_STATUS_CURRENT_STATE.SERVICE_PAUSED => "paused",
             _ => process.dwCurrentState.ToString()
         };
+    }
+
+    private static unsafe SERVICE_STATUS_PROCESS ReadProcess(CloseServiceHandleSafeHandle service)
+    {
+        Span<byte> buffer = stackalloc byte[Marshal.SizeOf<SERVICE_STATUS_PROCESS>()];
+        if (!PInvoke.QueryServiceStatusEx(service, SC_STATUS_TYPE.SC_STATUS_PROCESS_INFO, buffer, out _))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        return MemoryMarshal.Read<SERVICE_STATUS_PROCESS>(buffer);
     }
 
     private static unsafe string? ReadBinaryPath(CloseServiceHandleSafeHandle service)
@@ -312,6 +441,7 @@ public static class WindowsServiceManager
             throw new NvApiException("The current process path is not available, so the service binary cannot be installed.");
         }
 
+        RejectFrameworkDependent(source);
         Directory.CreateDirectory(OtcPaths.InstallDirectory);
         string dest = OtcPaths.InstalledExecutable;
         if (!string.Equals(Path.GetFullPath(source), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
@@ -322,6 +452,27 @@ public static class WindowsServiceManager
         return dest;
     }
 
+    private static void RejectFrameworkDependent(string source)
+    {
+        string file = Path.GetFileName(source);
+        if (file.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            || file.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NvApiException(
+                "otc service install must be run from the published NativeAOT otc.exe, not the dotnet host.");
+        }
+
+        string? directory = Path.GetDirectoryName(source);
+        string stem = Path.GetFileNameWithoutExtension(source);
+        if (directory is not null
+            && (File.Exists(Path.Combine(directory, stem + ".dll"))
+                || File.Exists(Path.Combine(directory, stem + ".deps.json"))))
+        {
+            throw new NvApiException(
+                "otc service install requires the NativeAOT otc.exe. Framework-dependent builds are not installed because the service image is only the executable.");
+        }
+    }
+
     private static string SeedConfig(string? seedConfigPath, bool resetConfig)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
@@ -329,6 +480,11 @@ public static class WindowsServiceManager
         {
             if (!string.IsNullOrWhiteSpace(seedConfigPath))
             {
+                if (!File.Exists(seedConfigPath))
+                {
+                    throw new FileNotFoundException($"Service config '{seedConfigPath}' was not found.", seedConfigPath);
+                }
+
                 ServiceConfig loaded = ServiceConfig.Load(seedConfigPath);
                 ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
             }
@@ -355,21 +511,42 @@ public static class WindowsServiceManager
             && string.Equals(Path.GetFullPath(self), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase);
         if (!runningFromInstall)
         {
-            File.Delete(dest);
+            DeleteInstalledExecutable(dest);
             TryDeleteInstallDirectory();
             return;
         }
 
-        string script = Path.Combine(Path.GetTempPath(), "otc-remove-binary.cmd");
-        File.WriteAllText(
-            script,
-            $"@echo off{Environment.NewLine}ping -n 3 127.0.0.1 >nul{Environment.NewLine}del /f /q \"{dest}\"{Environment.NewLine}rmdir \"{OtcPaths.InstallDirectory}\"{Environment.NewLine}del /f /q \"%~f0\"{Environment.NewLine}");
-        _ = Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{script}\"")
+        string retired = Path.Combine(
+            OtcPaths.InstallDirectory,
+            $"otc.exe.removing-{Environment.ProcessId}");
+        File.Move(dest, retired, overwrite: true);
+        ProcessStartInfo cleanup = new()
         {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
             CreateNoWindow = true,
             UseShellExecute = false,
             WindowStyle = ProcessWindowStyle.Hidden
-        });
+        };
+        cleanup.ArgumentList.Add("/c");
+        cleanup.ArgumentList.Add(
+            $"ping -n 3 127.0.0.1 >nul & del /f /q \"{retired}\" & rmdir \"{OtcPaths.InstallDirectory}\"");
+        _ = Process.Start(cleanup);
+    }
+
+    private static void DeleteInstalledExecutable(string dest)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Delete(dest);
+                return;
+            }
+            catch (Exception ex) when (attempt < 25 && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(200);
+            }
+        }
     }
 
     private static void TryDeleteInstallDirectory()
@@ -397,6 +574,24 @@ public static class WindowsServiceManager
             throw new NvApiException("This service command must be run from an elevated process.");
         }
     }
+
+    private static unsafe void EnsureNotInstalled()
+    {
+        using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+        using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryStatus, missingOk: true);
+        if (!service.IsInvalid)
+        {
+            throw new NvApiException($"Service '{ServiceName}' is already installed. Uninstall it before installing again.");
+        }
+    }
+
+    private static unsafe void TryDelete(CloseServiceHandleSafeHandle service)
+    {
+        if (!service.IsInvalid)
+        {
+            _ = PInvoke.DeleteService(service);
+        }
+    }
 }
 
 [SupportedOSPlatform("windows5.1.2600")]
@@ -413,6 +608,7 @@ public static class WindowsServiceHost
     private const uint StopPending = 0x3;
     private const uint Stopped = 0x1;
 
+    private static readonly object StatusLock = new();
     private static string? s_configPath;
     private static CancellationTokenSource? s_cancel;
     private static SERVICE_STATUS_HANDLE s_statusHandle;
@@ -458,38 +654,40 @@ public static class WindowsServiceHost
 
         SetState(StartPending, 0, 3000);
         s_cancel = new CancellationTokenSource();
-        Exception? failure = null;
+        uint exitCode = 0;
         Thread worker = new(() =>
         {
             try
             {
                 ServiceConfig config = ServiceConfig.Load(s_configPath ?? OtcPaths.ConfigPath);
                 RollingFileLogger logger = new(OtcPaths.LogPath);
-                FanControlRunner runner = new(() => new NvFanController(), logger.Write);
+                FanControlRunner runner = new(() => new NvFanController(), message => LogBestEffort(logger, message));
                 while (!s_cancel.IsCancellationRequested)
                 {
                     using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(1));
                     if (gate is null)
                     {
-                        logger.Write(FanWriterLock.BusyMessage);
+                        LogBestEffort(logger, FanWriterLock.BusyMessage);
                         continue;
                     }
 
-                    runner.Run(config, s_cancel.Token);
+                    runner.Run(config, s_cancel.Token, restoreAutomatic: true);
                     break;
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException)
             {
-                failure = ex;
-                try
-                {
-                    new RollingFileLogger(OtcPaths.LogPath).Write(ex.Message);
-                }
-                catch (Exception)
-                {
-                    // The SCM stop status is the remaining signal.
-                }
+                // A stop or shutdown request ends in SERVICE_STOPPED with exit code 0.
+            }
+            catch (FanRestoreException ex)
+            {
+                exitCode = 1;
+                LogServiceFailure(ex);
+            }
+            catch (Exception ex)
+            {
+                exitCode = 2;
+                LogServiceFailure(ex);
             }
         })
         {
@@ -501,7 +699,7 @@ public static class WindowsServiceHost
         worker.Join();
         s_cancel.Dispose();
         s_cancel = null;
-        SetState(Stopped, 0, 0, failure is null ? 0u : 1u);
+        SetState(Stopped, 0, 0, exitCode);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -518,7 +716,12 @@ public static class WindowsServiceHost
                 s_cancel?.Cancel();
                 return 0;
             case ServiceControlInterrogate:
-                SetState(s_state, s_state == Running ? ServiceAcceptStop | ServiceAcceptShutdown : 0, 0);
+                lock (StatusLock)
+                {
+                    uint accepted = s_state == Running ? ServiceAcceptStop | ServiceAcceptShutdown : 0;
+                    PublishStatus(s_state, accepted, s_checkpoint, 0);
+                }
+
                 return 0;
             default:
                 return 0;
@@ -527,15 +730,46 @@ public static class WindowsServiceHost
 
     private static unsafe void SetState(uint state, uint accepted, uint waitHint, uint exitCode = 0)
     {
-        s_state = state;
-        s_checkpoint = state is StartPending or StopPending ? s_checkpoint + 1 : 0;
+        lock (StatusLock)
+        {
+            s_state = state;
+            s_checkpoint = state is StartPending or StopPending ? s_checkpoint + 1 : 0;
+            PublishStatus(s_state, accepted, s_checkpoint, waitHint, exitCode);
+        }
+    }
+
+    private static void LogServiceFailure(Exception ex)
+    {
+        try
+        {
+            LogBestEffort(new RollingFileLogger(OtcPaths.LogPath), ex.Message);
+        }
+        catch (Exception)
+        {
+            // The SCM stop status is the remaining signal.
+        }
+    }
+
+    private static void LogBestEffort(RollingFileLogger logger, string message)
+    {
+        try
+        {
+            logger.Write(message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static unsafe void PublishStatus(uint state, uint accepted, uint checkpoint, uint waitHint, uint exitCode = 0)
+    {
         SERVICE_STATUS status = new()
         {
             dwServiceType = ENUM_SERVICE_TYPE.SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState = (SERVICE_STATUS_CURRENT_STATE)state,
             dwControlsAccepted = accepted,
             dwWin32ExitCode = exitCode,
-            dwCheckPoint = s_checkpoint,
+            dwCheckPoint = checkpoint,
             dwWaitHint = waitHint
         };
         _ = PInvoke.SetServiceStatus(s_statusHandle, &status);

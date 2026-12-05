@@ -37,16 +37,16 @@ internal static class Program
                     WriteReport(controller.Status(options.GpuIndex), options);
                     return ExitOk;
                 }),
-                "set" => WithFanWriter(() => RunSet(args[1..])),
-                "auto" => WithFanWriter(() => RunHardware(args[1..], (controller, options) =>
+                "set" => RunWriter(args[1..], () => RunSet(args[1..])),
+                "auto" => RunWriter(args[1..], () => RunHardware(args[1..], (controller, options) =>
                 {
                     WriteReport(controller.SetAuto(options.GpuIndex, options.CoolerId), options);
                     return ExitOk;
                 })),
-                "fan-stop" => WithFanWriter(() => RunFanStop(args[1..])),
-                "floor" => WithFanWriter(() => RunFloor(args[1..])),
-                "curve" => WithFanWriter(() => RunCurve(args[1..])),
-                "run" => WithFanWriter(() => CliService.RunForeground(args[1..])),
+                "fan-stop" => RunWriter(args[1..], () => RunFanStop(args[1..])),
+                "floor" => RunWriter(args[1..], () => RunFloor(args[1..])),
+                "curve" => RunWriter(args[1..], () => RunCurve(args[1..])),
+                "run" => RunWriter(args[1..], () => CliService.RunForeground(args[1..])),
                 "service" => CliService.Dispatch(args[1..]),
                 _ => Unknown(args[0])
             };
@@ -387,6 +387,49 @@ internal static class Program
         {
             Console.Error.WriteLine("Restored the previous fan policy.");
         }
+    }
+
+    private static int RunWriter(string[] args, Func<int> action)
+    {
+        if (IsHelpRequest(args))
+        {
+            return action();
+        }
+
+        return WithFanWriter(action);
+    }
+
+    private static bool IsHelpRequest(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg is "-h" or "--help")
+            {
+                return true;
+            }
+
+            if (i + 1 >= args.Length)
+            {
+                continue;
+            }
+
+            if (arg is "--config" or "--fan")
+            {
+                i++;
+                continue;
+            }
+
+            bool numeric = arg is "--gpu" or "--duration" or "--min" or "--max" or "--interval";
+            bool fractional = arg is "--ramp-start" or "--ramp-end" or "--hysteresis";
+            if ((numeric && int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                || (fractional && double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
+            {
+                i++;
+            }
+        }
+
+        return false;
     }
 
     internal static int WithFanWriter(Func<int> action)

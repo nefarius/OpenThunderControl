@@ -502,6 +502,7 @@ public sealed class FanControlSession : IDisposable
     private readonly HashSet<int> _fallbackGpus = [];
     private readonly HashSet<int> _controlRestoredGpus = [];
     private bool _restoreStarted;
+    private bool _forceAutomatic;
     private bool _restoreCompleted;
     private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
@@ -661,7 +662,7 @@ public sealed class FanControlSession : IDisposable
         return bound;
     }
 
-    public RestoreResult Restore()
+    public RestoreResult Restore(bool forceAutomatic = false)
     {
         lock (_restoreGate)
         {
@@ -670,8 +671,17 @@ public sealed class FanControlSession : IDisposable
                 return _lastRestore;
             }
 
+            if (_restoreStarted)
+            {
+                forceAutomatic = _forceAutomatic;
+            }
+            else
+            {
+                _forceAutomatic = forceAutomatic;
+            }
+
             _restoreStarted = true;
-            if (_changedGpus.Count == 0)
+            if (!forceAutomatic && _changedGpus.Count == 0)
             {
                 bool retainedFallback = _fallbackGpus.Count > 0;
                 _lastRestore = new RestoreResult(true, !retainedFallback, retainedFallback, false, null);
@@ -679,13 +689,13 @@ public sealed class FanControlSession : IDisposable
                 return _lastRestore;
             }
 
-            bool previousOk = true;
+            bool previousOk = !forceAutomatic;
             bool failed = false;
             List<string> errors = [];
 
             foreach (FanSnapshot snapshot in _snapshots)
             {
-                if (!_changedGpus.Contains(snapshot.GpuIndex))
+                if (!forceAutomatic && !_changedGpus.Contains(snapshot.GpuIndex))
                 {
                     continue;
                 }
@@ -700,6 +710,20 @@ public sealed class FanControlSession : IDisposable
                         if (mergeError is not null)
                         {
                             errors.Add(mergeError);
+                        }
+                    }
+                    else if (forceAutomatic)
+                    {
+                        try
+                        {
+                            _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot));
+                            _fallbackGpus.Add(snapshot.GpuIndex);
+                            _controlRestoredGpus.Add(snapshot.GpuIndex);
+                        }
+                        catch (Exception ex)
+                        {
+                            gpuFailed = true;
+                            errors.Add($"GPU {snapshot.GpuIndex} automatic restore failed ({ex.Message}).");
                         }
                     }
                     else
@@ -734,6 +758,10 @@ public sealed class FanControlSession : IDisposable
                 if (!gpuFailed)
                 {
                     _changedGpus.Remove(snapshot.GpuIndex);
+                }
+                else if (forceAutomatic)
+                {
+                    _changedGpus.Add(snapshot.GpuIndex);
                 }
             }
 

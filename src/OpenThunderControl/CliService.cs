@@ -83,19 +83,37 @@ internal static class CliService
     [SupportedOSPlatform("windows5.1.2600")]
     private static int RunService(string? configPath)
     {
+        if (configPath is not null && !File.Exists(configPath))
+        {
+            Console.Error.WriteLine($"Service config '{configPath}' was not found.");
+            return 64;
+        }
+
         WindowsServiceHost.Run(configPath);
         return 0;
     }
 
     private static int RunCurve(string? configPath)
     {
+        if (configPath is not null && !File.Exists(configPath))
+        {
+            Console.Error.WriteLine($"Service config '{configPath}' was not found.");
+            return 64;
+        }
+
         ServiceConfig config = ServiceConfig.Load(configPath ?? OtcPaths.ConfigPath);
         using CancellationTokenSource cancel = new();
+        using ManualResetEventSlim restored = new(false);
         Console.CancelKeyPress += (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
             cancel.Cancel();
         };
+        ConsoleRestoreHook.Register(() =>
+        {
+            cancel.Cancel();
+            restored.Wait();
+        }, handleCancelKey: false);
         Console.Error.WriteLine("Fan curve active. Ctrl+C restores the previous fan policy.");
         try
         {
@@ -106,6 +124,11 @@ internal static class CliService
         catch (OperationCanceledException)
         {
             return 0;
+        }
+        finally
+        {
+            restored.Set();
+            ConsoleRestoreHook.Unregister();
         }
     }
 

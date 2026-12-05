@@ -96,6 +96,145 @@ public sealed class FanControlRunnerTests
         Assert.Equal(0, backend.FailTemperatureReads);
     }
 
+    [Fact]
+    public void ForegroundRunRestoresTheCapturedManualPolicy()
+    {
+        FakeNvApiBackend backend = new();
+        using (NvFanController setup = new(backend))
+        {
+            _ = setup.SetDuty(40);
+        }
+
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            wait: (_, _) => true);
+        runner.Run(ServiceConfig.Default() with { FanStop = null }, CancellationToken.None);
+
+        Assert.All(backendStatus(backend), fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(40u, fan.TargetPercent);
+        });
+    }
+
+    [Fact]
+    public void ServiceStopRestoresAutomaticControl()
+    {
+        FakeNvApiBackend backend = new();
+        using (NvFanController setup = new(backend))
+        {
+            _ = setup.SetDuty(40);
+        }
+
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            wait: (_, _) => true);
+        runner.Run(
+            ServiceConfig.Default() with { FanStop = null },
+            CancellationToken.None,
+            restoreAutomatic: true);
+
+        Assert.All(backendStatus(backend), fan =>
+        {
+            Assert.Equal(FanControlMode.Auto, fan.Mode);
+            Assert.Equal(0u, fan.TargetPercent);
+            Assert.Equal(0u, fan.DutyPercent);
+        });
+    }
+
+    [Fact]
+    public void RepeatedTemperatureFailuresRestoreInsteadOfHoldingManualDuty()
+    {
+        FakeNvApiBackend backend = new();
+        int waits = 0;
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            wait: (_, _) =>
+            {
+                waits++;
+                backend.FailTemperatureReads = 5;
+                return false;
+            });
+
+        NvApiException ex = Assert.Throws<NvApiException>(() =>
+            runner.Run(
+                ServiceConfig.Default() with { FanStop = null, StartupRetrySeconds = 0 },
+                CancellationToken.None));
+        Assert.Contains("temperature", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, waits);
+        Assert.Equal(2, backend.SetControlCalls);
+        backend.FailTemperatureReads = 0;
+        Assert.All(backendStatus(backend), fan =>
+        {
+            Assert.Equal(FanControlMode.Auto, fan.Mode);
+            Assert.Equal(0u, fan.TargetPercent);
+        });
+    }
+
+    [Fact]
+    public void ServiceStopSetsAutomaticControlWhenTheDutyAlreadyMatches()
+    {
+        FakeNvApiBackend backend = new();
+        using (NvFanController setup = new(backend))
+        {
+            _ = setup.SetDuty(48);
+        }
+
+        int writesBeforeRestore = 0;
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            wait: (_, _) =>
+            {
+                writesBeforeRestore = backend.SetControlCalls;
+                return true;
+            });
+        runner.Run(
+            ServiceConfig.Default() with { FanStop = null },
+            CancellationToken.None,
+            restoreAutomatic: true);
+
+        Assert.Equal(1, writesBeforeRestore);
+        Assert.Equal(2, backend.SetControlCalls);
+        Assert.All(backendStatus(backend), fan =>
+        {
+            Assert.Equal(FanControlMode.Auto, fan.Mode);
+            Assert.Equal(0u, fan.TargetPercent);
+        });
+    }
+
+    [Fact]
+    public void CancelledRestoreFailureStaysARestoreFailure()
+    {
+        FakeNvApiBackend backend = new();
+        using (NvFanController setup = new(backend))
+        {
+            _ = setup.SetDuty(40);
+        }
+
+        backend.SetControlFailures.Enqueue(false);
+        backend.SetControlFailures.Enqueue(true);
+        using CancellationTokenSource cancel = new();
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            wait: (_, token) =>
+            {
+                cancel.Cancel();
+                return token.IsCancellationRequested;
+            });
+
+        FanRestoreException ex = Assert.Throws<FanRestoreException>(() =>
+            runner.Run(
+                ServiceConfig.Default() with { FanStop = null, StartupRetrySeconds = 30 },
+                cancel.Token,
+                restoreAutomatic: true));
+        Assert.Contains("automatic restore", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.All(backendStatus(backend), fan =>
+        {
+            Assert.Equal(FanControlMode.Auto, fan.Mode);
+            Assert.Equal(0u, fan.TargetPercent);
+        });
+    }
+
     private static IReadOnlyList<FanChannelState> backendStatus(FakeNvApiBackend backend)
     {
         using NvFanController controller = new(backend);

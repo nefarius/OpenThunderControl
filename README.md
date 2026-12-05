@@ -66,7 +66,7 @@ otc service install
 
 ## Windows service
 
-Install from an elevated shell. This copies the current `otc.exe` to `%ProgramFiles%\OpenThunderControl\otc.exe`, seeds `%ProgramData%\OpenThunderControl\config.json` when that file is absent, and registers the `OpenThunderControl` service (delayed auto-start, restart after 5s / 15s / 30s).
+Install from an elevated shell by running the published NativeAOT `otc.exe`. `dotnet` and framework-dependent launches are rejected: the service image is only that executable, so the runtime files beside a normal build are not installed. This copies `otc.exe` to `%ProgramFiles%\OpenThunderControl\otc.exe`, seeds `%ProgramData%\OpenThunderControl\config.json` when that file is absent, and registers the `OpenThunderControl` service (delayed auto-start, restart after 5s / 15s / 30s). An existing registration is rejected before any file is replaced. `--config` must already exist; omitting it seeds the balanced default. The config is written only after service registration succeeds. A failed registration is removed again.
 
 ```powershell
 otc service install
@@ -83,7 +83,7 @@ otc service uninstall
 
 `--reset-config` replaces the seeded config. `--no-start` registers the service without starting it. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
 
-The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document. `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C.
+The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document. `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C or console close. Service stop and shutdown set the selected coolers back to automatic control, including level 0, even when this run did not rewrite a duty that was already manual. A clean stop reports exit code 0 and does not restart. `otc service stop` disables the service for 30 seconds, the longest restart delay, and then restores auto-start so a restart queued by an earlier failure cannot undo the stop. A failed stop reports a nonzero exit code; recovery actions apply to that failure as well as to a crash. `otc service stop` and `otc service uninstall` refuse to continue when that restore reports failure. A startup failure that never changed fan policy still can be uninstalled. Restart actions are 5s, 15s, and 30s, and the failure counter resets after one day.
 
 `otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 

@@ -7,7 +7,9 @@ public sealed class FanWriterLockTests
     [Fact]
     public void SecondAcquireFailsUntilTheFirstIsReleased()
     {
-        using FanWriterLock first = FanWriterLock.Acquire();
+        FanWriterLock? acquired = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(5));
+        Assert.True(acquired is not null, "Expected to acquire the fan writer lock within 5 seconds.");
+        using FanWriterLock first = acquired;
         FanWriterLock? blocked = null;
         Thread contender = new(() => blocked = FanWriterLock.TryAcquire(TimeSpan.Zero));
         contender.Start();
