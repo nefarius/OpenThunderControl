@@ -525,10 +525,18 @@ public static partial class WindowsServiceManager
 
     private static void WithServiceControl(Action action)
     {
+        PrepareInstallDirectory();
+        string lockPath = ServiceControlLock.PathFor(OtcPaths.InstallDirectory);
+        if (File.Exists(lockPath))
+        {
+            RejectReparsePoint(lockPath, "The OpenThunderControl service-control lock is a link.");
+            GrantAdministratorsAndSystem(lockPath, directory: false);
+        }
+
         using FileStream control = ServiceControlLock.Acquire(
-            ServiceControlLock.PathFor(OtcPaths.InstallDirectory),
+            lockPath,
             TimeSpan.FromSeconds(90),
-            path => GrantAdministratorsAndSystem(path, directory: false));
+            () => CreateSecureLockFile(lockPath));
         try
         {
             action();
@@ -537,6 +545,89 @@ public static partial class WindowsServiceManager
         {
             control.Dispose();
             TryDeleteInstallDirectory();
+        }
+    }
+
+    private static void PrepareInstallDirectory()
+    {
+        DirectoryInfo info = new(OtcPaths.InstallDirectory);
+        if (!info.Exists)
+        {
+            info.Create(InstallDirectorySecurity());
+            info.Refresh();
+        }
+
+        RejectReparsePoint(info.FullName, "The OpenThunderControl install directory is a link, so the service-control lock cannot be trusted.");
+        EnableOwnershipPrivileges();
+        info.SetAccessControl(InstallDirectorySecurity());
+    }
+
+    private static void CreateSecureLockFile(string path)
+    {
+        FileInfo info = new(path);
+        if (info.Exists)
+        {
+            return;
+        }
+
+        try
+        {
+            using FileStream created = info.Create(
+                FileMode.CreateNew,
+                FileSystemRights.FullControl,
+                FileShare.None,
+                bufferSize: 1,
+                FileOptions.None,
+                AdminFileSecurity());
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            // Another elevated command created the lock file first.
+        }
+    }
+
+    private static void RejectReparsePoint(string path, string message)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new NvApiException(message);
+        }
+    }
+
+    private static DirectorySecurity InstallDirectorySecurity()
+    {
+        DirectorySecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        AddFullControl(security, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.ReadAndExecute,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        return security;
+    }
+
+    private static FileSecurity AdminFileSecurity()
+    {
+        FileSecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        AddFullControl(security, InheritanceFlags.None);
+        return security;
+    }
+
+    private static void AddFullControl(FileSystemSecurity security, InheritanceFlags inherit)
+    {
+        foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(principal, null),
+                FileSystemRights.FullControl,
+                inherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
         }
     }
 
@@ -800,15 +891,7 @@ public static partial class WindowsServiceManager
         FileSystemSecurity security = directory ? new DirectorySecurity() : new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
-        foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
-        {
-            security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(principal, null),
-                FileSystemRights.FullControl,
-                inherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-        }
+        AddFullControl(security, inherit);
 
         if (directory)
         {

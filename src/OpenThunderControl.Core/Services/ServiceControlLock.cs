@@ -9,27 +9,29 @@ internal static class ServiceControlLock
         return Path.Combine(directory, FileName);
     }
 
-    internal static FileStream Acquire(string path, TimeSpan timeout, Action<string>? protect = null)
+    internal static FileStream Acquire(string path, TimeSpan timeout, Action? prepare = null)
     {
-        string? directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
         DateTimeOffset deadline = DateTimeOffset.UtcNow.Add(timeout);
         while (true)
         {
-            FileStream stream;
             try
             {
-                stream = new FileStream(
+                return new FileStream(
                     path,
-                    FileMode.OpenOrCreate,
+                    FileMode.Open,
                     FileAccess.ReadWrite,
                     FileShare.None,
                     bufferSize: 1,
                     FileOptions.DeleteOnClose);
+            }
+            catch (FileNotFoundException) when (prepare is not null)
+            {
+                if (DateTimeOffset.UtcNow >= deadline)
+                {
+                    throw;
+                }
+
+                prepare();
             }
             catch (IOException ex) when (IsSharingViolation(ex))
             {
@@ -40,20 +42,7 @@ internal static class ServiceControlLock
                 }
 
                 Thread.Sleep(TimeSpan.FromMilliseconds(200));
-                continue;
             }
-
-            try
-            {
-                protect?.Invoke(path);
-            }
-            catch
-            {
-                stream.Dispose();
-                throw;
-            }
-
-            return stream;
         }
     }
 

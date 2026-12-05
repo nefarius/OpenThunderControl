@@ -96,7 +96,7 @@ otc service uninstall
 ### Interrupted commands
 
 - `otc service stop` disables the service for 30 seconds, the longest restart delay, and then restores the start type it found, so a restart queued by an earlier failure cannot undo the stop.
-- Install, stop, and uninstall take the same lock file in the install directory for the start-type update and for removing or replacing the installed files. A standard user cannot create that file. One command cannot save another's temporary disabled state over a manual or disabled start type, and uninstall cannot delete a binary or config that a later install has already registered.
+- Install, stop, and uninstall take the same lock file in the install directory for the start-type update and for removing or replacing the installed files. That directory is limited to SYSTEM and Administrators, plus read and execute for Users, including when it already exists. A standard user cannot create the lock file, and the lock file itself is not readable by Users. One command cannot save another's temporary disabled state over a manual or disabled start type, and uninstall cannot delete a binary or config that a later install has already registered.
 - If stop is killed during the wait, the service stays disabled until its previous start type is set again.
 - A failed uninstall waits the same 30 seconds before restoring that start type.
 

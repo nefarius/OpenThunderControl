@@ -9,6 +9,7 @@ public sealed class ServiceControlLockTests
     {
         using TempDir dir = new();
         string path = ServiceControlLock.PathFor(dir.Path);
+        File.WriteAllBytes(path, []);
         using FileStream first = ServiceControlLock.Acquire(path, TimeSpan.Zero);
         NvApiException ex = Assert.Throws<NvApiException>(() => ServiceControlLock.Acquire(path, TimeSpan.Zero));
         Assert.Contains("still updating the service", ex.Message, StringComparison.Ordinal);
@@ -16,19 +17,24 @@ public sealed class ServiceControlLockTests
 
         first.Dispose();
         Assert.False(File.Exists(path));
+        File.WriteAllBytes(path, []);
         using FileStream second = ServiceControlLock.Acquire(path, TimeSpan.Zero);
         Assert.True(File.Exists(path));
     }
 
     [Fact]
-    public void AFailedProtectDeletesTheLockFile()
+    public void AMissingLockFileIsCreatedByThePrepareCallback()
     {
         using TempDir dir = new();
         string path = ServiceControlLock.PathFor(dir.Path);
-        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() =>
-            ServiceControlLock.Acquire(path, TimeSpan.Zero, _ => throw new InvalidOperationException("acl")));
-        Assert.Contains("acl", ex.Message, StringComparison.Ordinal);
-        Assert.False(File.Exists(path));
+        int created = 0;
+        using FileStream stream = ServiceControlLock.Acquire(path, TimeSpan.FromSeconds(2), () =>
+        {
+            created++;
+            File.WriteAllBytes(path, []);
+        });
+        Assert.Equal(1, created);
+        Assert.True(File.Exists(path));
     }
 
     private sealed class TempDir : IDisposable
