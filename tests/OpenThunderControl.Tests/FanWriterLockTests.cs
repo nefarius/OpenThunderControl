@@ -43,7 +43,9 @@ public sealed class FanWriterLockTests
     [Fact]
     public void TheOwningThreadCanAcquireTheLockAgain()
     {
-        using FanWriterLock outer = FanWriterLock.Acquire();
+        FanWriterLock? acquired = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(5));
+        Assert.True(acquired is not null, "Expected to acquire the fan writer lock within 5 seconds.");
+        using FanWriterLock outer = acquired;
         using FanWriterLock inner = FanWriterLock.TryAcquire(TimeSpan.Zero)
             ?? throw new InvalidOperationException("The owning thread could not acquire the fan writer lock again.");
         FanWriterLock? blocked = null;
