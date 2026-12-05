@@ -705,14 +705,14 @@ public static partial class WindowsServiceManager
             return false;
         }
 
-        using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
-        if (gate is null)
-        {
-            return false;
-        }
-
         try
         {
+            using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
+            if (gate is null)
+            {
+                return false;
+            }
+
             using NvFanController controller = new();
             return FanRestorePending.AllCapturedFansAreAutomatic(targets, controller.ReadConfirmationInventory(targets));
         }
@@ -1086,6 +1086,7 @@ public static class WindowsServiceHost
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
                     onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId));
+                bool settled = false;
                 while (!s_cancel.IsCancellationRequested)
                 {
                     using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(1));
@@ -1097,37 +1098,35 @@ public static class WindowsServiceHost
 
                     try
                     {
-                        runner.Run(config, s_cancel.Token, restoreAutomatic: true);
+                        try
+                        {
+                            runner.Run(config, s_cancel.Token, restoreAutomatic: true);
+                        }
+                        catch (FanRestoreException)
+                        {
+                            throw;
+                        }
+
+                        markerConfirmed = ClearConfirmedMarker(logger);
+                        settled = true;
                     }
-                    catch (FanRestoreException)
+                    catch (OperationCanceledException)
                     {
-                        throw;
+                        markerConfirmed = ClearConfirmedMarker(logger);
+                        settled = true;
                     }
 
                     break;
                 }
 
-                try
+                if (!settled)
                 {
-                    markerConfirmed = WindowsServiceManager.TryClearConfirmedMarker();
-                }
-                catch (Exception ex)
-                {
-                    LogBestEffort(logger, $"The fan restore marker could not be removed ({ex.Message}).");
+                    markerConfirmed = ClearConfirmedMarker(logger);
                 }
             }
             catch (OperationCanceledException)
             {
-                try
-                {
-                    markerConfirmed = WindowsServiceManager.TryClearConfirmedMarker();
-                }
-                catch (Exception ex)
-                {
-                    LogBestEffort(
-                        new RollingFileLogger(OtcPaths.LogPath),
-                        $"The fan restore marker could not be removed ({ex.Message}).");
-                }
+                markerConfirmed = ClearConfirmedMarker(new RollingFileLogger(OtcPaths.LogPath));
             }
             catch (FanRestoreException ex)
             {
@@ -1185,6 +1184,19 @@ public static class WindowsServiceHost
             s_state = state;
             s_checkpoint = state is StartPending or StopPending ? s_checkpoint + 1 : 0;
             PublishStatus(s_state, accepted, s_checkpoint, waitHint, exitCode);
+        }
+    }
+
+    private static bool ClearConfirmedMarker(RollingFileLogger logger)
+    {
+        try
+        {
+            return WindowsServiceManager.TryClearConfirmedMarker();
+        }
+        catch (Exception ex)
+        {
+            LogBestEffort(logger, $"The fan restore marker could not be removed ({ex.Message}).");
+            return true;
         }
     }
 

@@ -39,4 +39,17 @@ public sealed class FanWriterLockTests
         Assert.Null(releaseError);
         Assert.NotNull(blocked);
     }
+
+    [Fact]
+    public void TheOwningThreadCanAcquireTheLockAgain()
+    {
+        using FanWriterLock outer = FanWriterLock.Acquire();
+        using FanWriterLock inner = FanWriterLock.TryAcquire(TimeSpan.Zero)
+            ?? throw new InvalidOperationException("The owning thread could not acquire the fan writer lock again.");
+        FanWriterLock? blocked = null;
+        Thread contender = new(() => blocked = FanWriterLock.TryAcquire(TimeSpan.Zero));
+        contender.Start();
+        contender.Join();
+        Assert.Null(blocked);
+    }
 }
