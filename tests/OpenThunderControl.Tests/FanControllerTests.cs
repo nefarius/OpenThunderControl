@@ -40,9 +40,41 @@ public sealed class FanControllerTests
         backend.SetPci(1, second);
         backend.FailFanControlHandle = 2;
         using NvFanController controller = new(backend);
-        GpuSummary gpu = Assert.Single(controller.ReadConfirmationInventory([new PendingTarget(0, null, first)]));
+        PendingTarget target = new(0, null, first);
+        IReadOnlyList<GpuSummary> inventory = controller.ReadConfirmationInventory([target]);
+        Assert.Equal(2, inventory.Count);
+        GpuSummary gpu = Assert.Single(inventory, item => item.Fans.Count > 0);
         Assert.Equal(0, gpu.Index);
         Assert.Equal(first, gpu.Pci);
+        Assert.True(FanRestorePending.AllCapturedFansAreAutomatic([target], inventory));
+    }
+
+    [Fact]
+    public void LegacyConfirmationCountsEveryEnumeratedGpu()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        backend.SetPci(0, new PciIdentifiers(0x220410DE, 0x11111111, 0xA1, 0x2204));
+        backend.SetPci(1, new PciIdentifiers(0x220410DE, 0x22222222, 0xA1, 0x2204));
+        backend.FailFanControlHandle = 2;
+        using NvFanController controller = new(backend);
+        PendingTarget legacy = new(0, null);
+        IReadOnlyList<GpuSummary> inventory = controller.ReadConfirmationInventory([legacy]);
+        Assert.Equal(2, inventory.Count);
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([legacy], inventory));
+    }
+
+    [Fact]
+    public void ConfirmationRejectsACoolerWithNoControlEntry()
+    {
+        FakeNvApiBackend backend = new();
+        backend.RemoveControlEntry(0, 1);
+        using NvFanController controller = new(backend);
+        PendingTarget target = new(0, 1);
+        IReadOnlyList<GpuSummary> inventory = controller.ReadConfirmationInventory([target]);
+        FanChannelState fan = Assert.Single(Assert.Single(inventory).Fans, item => item.CoolerId == 1);
+        Assert.Equal(FanControlMode.Manual, fan.Mode);
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([target], inventory));
     }
 
     [Fact]

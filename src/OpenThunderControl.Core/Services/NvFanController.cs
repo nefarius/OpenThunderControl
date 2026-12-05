@@ -82,25 +82,21 @@ public sealed class NvFanController : IDisposable
             }
         }
 
-        List<GpuSummary> selected = [];
+        List<GpuSummary> inventory = [];
         foreach (GpuHandleInfo gpu in _backend.EnumerateGpus())
         {
             PciIdentifiers pci = _backend.GetPciIds(gpu.Handle);
-            if (!neededPci.Contains(pci) && !neededIndexes.Contains(gpu.Index))
-            {
-                continue;
-            }
-
-            selected.Add(new GpuSummary
+            bool selected = neededPci.Contains(pci) || neededIndexes.Contains(gpu.Index);
+            inventory.Add(new GpuSummary
             {
                 Index = gpu.Index,
-                Name = _backend.GetFullName(gpu.Handle),
+                Name = selected ? _backend.GetFullName(gpu.Handle) : string.Empty,
                 Pci = pci,
-                Fans = ReadFans(gpu.Handle)
+                Fans = selected ? ReadFans(gpu.Handle) : []
             });
         }
 
-        return selected;
+        return inventory;
     }
 
     private List<FanChannelState> ReadFans(nint gpu)
@@ -115,7 +111,8 @@ public sealed class NvFanController : IDisposable
             fans.Add(new FanChannelState
             {
                 CoolerId = entry.CoolerId,
-                Mode = controlEntry?.Mode ?? FanControlMode.Auto,
+                // A missing control entry is not evidence that the cooler is automatic.
+                Mode = controlEntry?.Mode ?? FanControlMode.Manual,
                 Rpm = entry.Rpm,
                 DutyPercent = entry.CurrentLevel,
                 TargetPercent = controlEntry?.Level ?? entry.CurrentLevel,

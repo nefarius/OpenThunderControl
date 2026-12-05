@@ -121,6 +121,13 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         state.Arbiters?.Add(new ArbiterControlEntry((byte)coolerId, true));
     }
 
+    public void RemoveControlEntry(int gpuIndex, uint coolerId)
+    {
+        GpuHandleInfo gpu = _enumerated.FirstOrDefault(item => item.Index == gpuIndex)
+            ?? throw new InvalidOperationException($"GPU index {gpuIndex} does not exist.");
+        Gpu(gpu.Handle).Control.RemoveAll(entry => entry.CoolerId == coolerId);
+    }
+
     public void RemoveCooler(uint coolerId)
     {
         GpuState state = Primary;
