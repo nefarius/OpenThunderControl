@@ -177,6 +177,8 @@ dotnet test tests/OpenThunderControl.Tests/OpenThunderControl.Tests.csproj -c Re
 dotnet build OpenThunderControl.slnx -c Release
 ```
 
+GitHub Actions runs the Release tests and the NativeAOT `win-x64` publish on the `windows-2025` runner. The published `otc.exe` is uploaded as the `otc-win-x64` artifact.
+
 ### NativeAOT publish prerequisites (Windows)
 
 `dotnet test` / `dotnet build` do not need a C++ toolchain. NativeAOT publish (`-p:PublishAot=true -r win-x64`) must run on Windows x64 and requires a native linker:
