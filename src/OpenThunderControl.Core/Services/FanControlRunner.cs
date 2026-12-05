@@ -7,13 +7,13 @@ public sealed class FanControlRunner
     private readonly Func<NvFanController> _createController;
     private readonly Action<string>? _log;
     private readonly Func<TimeSpan, CancellationToken, bool>? _wait;
-    private readonly Action? _onSessionStarted;
+    private readonly Action<FanControlSession>? _onSessionStarted;
 
     public FanControlRunner(
         Func<NvFanController> createController,
         Action<string>? log = null,
         Func<TimeSpan, CancellationToken, bool>? wait = null,
-        Action? onSessionStarted = null)
+        Action<FanControlSession>? onSessionStarted = null)
     {
         _createController = createController ?? throw new ArgumentNullException(nameof(createController));
         _log = log;
@@ -69,9 +69,9 @@ public sealed class FanControlRunner
             config.GpuIndex,
             config.CoolerId,
             restoreArbiters: config.FanStop is not null);
+        _onSessionStarted?.Invoke(session);
         try
         {
-            _onSessionStarted?.Invoke();
             if (config.FanStop is bool fanStop)
             {
                 _ = controller.SetFanStop(fanStop, config.GpuIndex, config.CoolerId, session);

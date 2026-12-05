@@ -235,6 +235,59 @@ public sealed class FanControlRunnerTests
         });
     }
 
+    [Fact]
+    public void UnknownCoolerFailsBeforeTheSessionCallback()
+    {
+        FakeNvApiBackend backend = new();
+        bool called = false;
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            onSessionStarted: _ => called = true);
+        NvApiException ex = Assert.Throws<NvApiException>(() =>
+            runner.Run(
+                ServiceConfig.Default() with { CoolerId = 99, FanStop = null, StartupRetrySeconds = 0 },
+                CancellationToken.None));
+        Assert.Contains("no cooler 99", ex.Message, StringComparison.Ordinal);
+        Assert.False(called);
+        Assert.Equal(0, backend.SetControlCalls);
+    }
+
+    [Fact]
+    public void SessionCallbackSeesCapturedGpusAndAPublishFailureDoesNotForceAutomatic()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using (NvFanController setup = new(backend))
+        {
+            _ = setup.SetDuty(40);
+        }
+
+        int writesAtStart = backend.SetControlCalls;
+        List<int> seen = [];
+        FanControlRunner runner = new(
+            () => new NvFanController(backend),
+            onSessionStarted: session =>
+            {
+                seen.AddRange(session.CapturedGpuIndexes);
+                throw new IOException("marker disk full");
+            });
+
+        IOException ex = Assert.Throws<IOException>(() =>
+            runner.Run(
+                ServiceConfig.Default() with { FanStop = null, StartupRetrySeconds = 0 },
+                CancellationToken.None,
+                restoreAutomatic: true));
+        Assert.Contains("marker disk full", ex.Message, StringComparison.Ordinal);
+        Assert.Equal([0, 1], seen);
+        Assert.Equal(writesAtStart, backend.SetControlCalls);
+        using NvFanController check = new(backend);
+        Assert.All(check.Status().Gpus, gpu => Assert.All(gpu.Fans, fan =>
+        {
+            Assert.Equal(FanControlMode.Manual, fan.Mode);
+            Assert.Equal(40u, fan.TargetPercent);
+        }));
+    }
+
     private static IReadOnlyList<FanChannelState> backendStatus(FakeNvApiBackend backend)
     {
         using NvFanController controller = new(backend);

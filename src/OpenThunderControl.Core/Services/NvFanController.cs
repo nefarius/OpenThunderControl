@@ -247,10 +247,16 @@ public sealed class NvFanController : IDisposable
         List<FanSnapshot> snapshots = [];
         foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
         {
+            IReadOnlyList<CoolerControlEntry> control = _backend.GetFanControl(gpu.Handle);
+            if (coolerId is uint id && !control.Any(entry => entry.CoolerId == id))
+            {
+                throw new NvApiException($"GPU {gpu.Index} has no cooler {id}.");
+            }
+
             snapshots.Add(new FanSnapshot(
                 gpu.Index,
                 gpu.Handle,
-                _backend.GetFanControl(gpu.Handle),
+                control,
                 restoreArbiters ? _backend.GetFanArbitersControl(gpu.Handle) : null,
                 coolerId,
                 restoreArbiters));
@@ -511,6 +517,20 @@ public sealed class FanControlSession : IDisposable
         _owner = owner;
         _backend = backend;
         _snapshots = snapshots;
+    }
+
+    public IReadOnlyList<int> CapturedGpuIndexes
+    {
+        get
+        {
+            int[] indexes = new int[_snapshots.Count];
+            for (int i = 0; i < _snapshots.Count; i++)
+            {
+                indexes[i] = _snapshots[i].GpuIndex;
+            }
+
+            return indexes;
+        }
     }
 
     public bool IsRestored

@@ -576,25 +576,42 @@ public static partial class WindowsServiceManager
     private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
     {
         MarkerRead marker = FanRestorePending.Read();
-        if (marker.Status == MarkerStatus.Unknown)
+        RestoreSettlement settlement = FanRestorePending.Classify(
+            win32ExitCode,
+            marker.Status,
+            FanRestorePending.ReadSettled());
+        switch (settlement)
         {
-            throw new NvApiException(
-                "Fan restoration could not be verified because the pending marker could not be read.");
-        }
+            case RestoreSettlement.Clear:
+            case RestoreSettlement.Settled:
+                return;
+            case RestoreSettlement.UnreadablePending:
+                throw new NvApiException(
+                    "Fan restoration could not be verified because the pending marker could not be read.");
+            case RestoreSettlement.UnreadableSettled:
+                throw new NvApiException(
+                    "Fan restoration could not be verified because the confirmation record could not be read.");
+            case RestoreSettlement.Unverified:
+                throw new NvApiException(
+                    "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+            case RestoreSettlement.VerifyPending:
+                if (!FanRestorePending.NamesEveryGpu(marker.Targets))
+                {
+                    throw new NvApiException(
+                        "The restore marker does not name every captured GPU. Start the OpenThunderControl service once, then retry.");
+                }
 
-        bool pending = marker.Status == MarkerStatus.Present;
-        if (!FanRestorePending.NeedsConfirmation(win32ExitCode, pending))
-        {
-            return;
-        }
+                if (!AutomaticControlIsConfirmed(marker.Targets))
+                {
+                    throw new NvApiException(
+                        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                }
 
-        if (!pending || !AutomaticControlIsConfirmed(marker.Targets))
-        {
-            throw new NvApiException(
-                "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                FanRestorePending.Settle();
+                return;
+            default:
+                throw new InvalidOperationException($"Unexpected restore settlement '{settlement}'.");
         }
-
-        FanRestorePending.Clear();
     }
 
     internal static void TryClearConfirmedMarker()
@@ -610,7 +627,7 @@ public static partial class WindowsServiceManager
 
     private static bool AutomaticControlIsConfirmed(IReadOnlyList<PendingTarget> targets)
     {
-        if (targets.Count == 0)
+        if (!FanRestorePending.NamesEveryGpu(targets))
         {
             return false;
         }
@@ -1021,7 +1038,7 @@ public static class WindowsServiceHost
                 FanControlRunner runner = new(
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
-                    onSessionStarted: () => FanRestorePending.Mark(config.GpuIndex, config.CoolerId));
+                    onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpuIndexes, config.CoolerId));
                 while (!s_cancel.IsCancellationRequested)
                 {
                     using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(1));

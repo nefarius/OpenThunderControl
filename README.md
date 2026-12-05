@@ -103,9 +103,13 @@ otc service uninstall
 ### Failed restoration
 
 - A failed stop reports a nonzero exit code. Restart actions are 5s, 15s, and 30s, and the failure counter resets after one day. Recovery actions apply to that failure as well as to a crash only after Windows has been restarted; until that restart, Windows queues them for a process crash only.
-- The service records the GPU and cooler when a fan session opens. Stop and uninstall confirm those saved targets. A later edit to `config.json` does not move or clear that obligation.
-- They refuse to continue while a recorded cooler is not automatic, when the marker cannot be read, and when the SCM registration was already removed but the marker remains. A later `otc auto` that leaves the recorded coolers automatic lets the command continue.
-- A startup failure that never opened a fan session still can be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
+- The service records each captured GPU, and the selected cooler, when a fan session opens. Stop and uninstall confirm those saved targets. A later edit to `config.json` does not move or clear that obligation. A captured GPU that is missing from NVAPI keeps the marker.
+- A recorded cooler that is not automatic blocks the command. `otc auto` clears that block only when it leaves those recorded coolers automatic.
+- An unreadable marker or an unreadable confirmation record stops the command before any hardware check. `otc auto` does not fix either of those.
+- After the recorded coolers are confirmed, the command stores that confirmation and removes the marker. A later stop or uninstall accepts it even when the service's last exit code is still 1. Exit code 1 with neither a marker nor a confirmation still refuses, because those coolers were never recorded.
+- A marker that does not name a GPU is not confirmed. Start the service once so it records the captured GPUs, then retry.
+- If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
+- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
 
 `otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 
