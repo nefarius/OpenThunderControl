@@ -245,6 +245,7 @@ public sealed class NvFanController : IDisposable
     public FanControlSession BeginSession(int? gpuIndex = null, uint? coolerId = null, bool restoreArbiters = false)
     {
         List<FanSnapshot> snapshots = [];
+        List<CapturedGpu> captured = [];
         foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
         {
             IReadOnlyList<CoolerControlEntry> control = _backend.GetFanControl(gpu.Handle);
@@ -253,6 +254,7 @@ public sealed class NvFanController : IDisposable
                 throw new NvApiException($"GPU {gpu.Index} has no cooler {id}.");
             }
 
+            captured.Add(new CapturedGpu(gpu.Index, _backend.GetPciIds(gpu.Handle)));
             snapshots.Add(new FanSnapshot(
                 gpu.Index,
                 gpu.Handle,
@@ -262,7 +264,7 @@ public sealed class NvFanController : IDisposable
                 restoreArbiters));
         }
 
-        return new FanControlSession(this, _backend, snapshots);
+        return new FanControlSession(this, _backend, snapshots, captured);
     }
 
     public int ApplyCurveDuty(
@@ -503,6 +505,7 @@ public sealed class FanControlSession : IDisposable
     private readonly NvFanController _owner;
     private readonly INvApiBackend _backend;
     private readonly IReadOnlyList<FanSnapshot> _snapshots;
+    private readonly IReadOnlyList<CapturedGpu> _capturedGpus;
     private readonly object _restoreGate = new();
     private readonly HashSet<int> _changedGpus = [];
     private readonly HashSet<int> _fallbackGpus = [];
@@ -512,12 +515,19 @@ public sealed class FanControlSession : IDisposable
     private bool _restoreCompleted;
     private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
-    internal FanControlSession(NvFanController owner, INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
+    internal FanControlSession(
+        NvFanController owner,
+        INvApiBackend backend,
+        IReadOnlyList<FanSnapshot> snapshots,
+        IReadOnlyList<CapturedGpu> capturedGpus)
     {
         _owner = owner;
         _backend = backend;
         _snapshots = snapshots;
+        _capturedGpus = capturedGpus;
     }
+
+    internal IReadOnlyList<CapturedGpu> CapturedGpus => _capturedGpus;
 
     public IReadOnlyList<int> CapturedGpuIndexes
     {

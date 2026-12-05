@@ -565,7 +565,7 @@ public static partial class WindowsServiceManager
                 if (!FanRestorePending.NamesEveryGpu(marker.Targets))
                 {
                     throw new NvApiException(
-                        "The restore marker does not name every captured GPU. Start the OpenThunderControl service once, then retry.");
+                        "The restore marker does not name every captured GPU, so a missing card cannot be confirmed.");
                 }
 
                 if (!AutomaticControlIsConfirmed(marker.Targets))
@@ -608,28 +608,10 @@ public static partial class WindowsServiceManager
         try
         {
             using NvFanController controller = new();
+            IReadOnlyList<GpuSummary> gpus = controller.Status(null).Gpus;
             foreach (PendingTarget target in targets)
             {
-                StatusReport report = controller.Status(target.GpuIndex);
-                bool any = false;
-                foreach (GpuSummary gpu in report.Gpus)
-                {
-                    foreach (FanChannelState fan in gpu.Fans)
-                    {
-                        if (target.CoolerId is uint selected && fan.CoolerId != selected)
-                        {
-                            continue;
-                        }
-
-                        any = true;
-                        if (fan.Mode != FanControlMode.Auto)
-                        {
-                            return false;
-                        }
-                    }
-                }
-
-                if (!any)
+                if (!FanRestorePending.CapturedFansAreAutomatic(target, gpus))
                 {
                     return false;
                 }
@@ -1006,7 +988,7 @@ public static class WindowsServiceHost
                 FanControlRunner runner = new(
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
-                    onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpuIndexes, config.CoolerId));
+                    onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId));
                 while (!s_cancel.IsCancellationRequested)
                 {
                     using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.FromSeconds(1));

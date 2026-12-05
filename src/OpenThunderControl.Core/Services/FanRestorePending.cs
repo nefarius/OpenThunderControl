@@ -1,9 +1,13 @@
 using System.Globalization;
 using System.Text;
 
+using OpenThunderControl.Models;
+
 namespace OpenThunderControl.Services;
 
-internal readonly record struct PendingTarget(int? GpuIndex, uint? CoolerId);
+internal readonly record struct PendingTarget(int? GpuIndex, uint? CoolerId, PciIdentifiers? Pci = null);
+
+internal readonly record struct CapturedGpu(int Index, PciIdentifiers Pci);
 
 internal enum MarkerStatus
 {
@@ -92,9 +96,9 @@ internal static class FanRestorePending
         Mark(MarkerPath, gpuIndex, coolerId);
     }
 
-    public static void MarkCaptured(IReadOnlyList<int> gpuIndexes, uint? coolerId)
+    public static void MarkCaptured(IReadOnlyList<CapturedGpu> gpus, uint? coolerId)
     {
-        MarkCaptured(MarkerPath, gpuIndexes, coolerId);
+        MarkCaptured(MarkerPath, gpus, coolerId);
     }
 
     public static void Clear()
@@ -136,24 +140,89 @@ internal static class FanRestorePending
 
     internal static void Mark(string markerPath, int? gpuIndex, uint? coolerId)
     {
-        Publish(markerPath, [new PendingTarget(gpuIndex, coolerId)], replaceUnspecifiedGpus: false);
+        Publish(markerPath, [new PendingTarget(gpuIndex, coolerId)]);
     }
 
-    internal static void MarkCaptured(string markerPath, IReadOnlyList<int> gpuIndexes, uint? coolerId)
+    internal static void MarkCaptured(string markerPath, IReadOnlyList<CapturedGpu> gpus, uint? coolerId)
     {
-        ArgumentNullException.ThrowIfNull(gpuIndexes);
-        if (gpuIndexes.Count == 0)
+        ArgumentNullException.ThrowIfNull(gpus);
+        if (gpus.Count == 0)
         {
             throw new IOException("The fan session did not capture a GPU, so the restore marker was not written.");
         }
 
-        PendingTarget[] added = new PendingTarget[gpuIndexes.Count];
-        for (int i = 0; i < gpuIndexes.Count; i++)
+        PendingTarget[] added = new PendingTarget[gpus.Count];
+        for (int i = 0; i < gpus.Count; i++)
         {
-            added[i] = new PendingTarget(gpuIndexes[i], coolerId);
+            added[i] = new PendingTarget(gpus[i].Index, coolerId, gpus[i].Pci);
         }
 
-        Publish(markerPath, added, replaceUnspecifiedGpus: true);
+        Publish(markerPath, added);
+    }
+
+    internal static bool CapturedFansAreAutomatic(PendingTarget target, IReadOnlyList<GpuSummary> gpus)
+    {
+        GpuSummary? gpu = MatchGpu(target, gpus);
+        if (gpu is null)
+        {
+            return false;
+        }
+
+        bool any = false;
+        foreach (FanChannelState fan in gpu.Fans)
+        {
+            if (target.CoolerId is uint selected && fan.CoolerId != selected)
+            {
+                continue;
+            }
+
+            any = true;
+            if (fan.Mode != FanControlMode.Auto)
+            {
+                return false;
+            }
+        }
+
+        return any;
+    }
+
+    private static GpuSummary? MatchGpu(PendingTarget target, IReadOnlyList<GpuSummary> gpus)
+    {
+        if (target.GpuIndex is null)
+        {
+            return null;
+        }
+
+        if (target.Pci is PciIdentifiers pci)
+        {
+            GpuSummary? found = null;
+            foreach (GpuSummary gpu in gpus)
+            {
+                if (gpu.Pci != pci)
+                {
+                    continue;
+                }
+
+                if (found is not null)
+                {
+                    return null;
+                }
+
+                found = gpu;
+            }
+
+            return found;
+        }
+
+        foreach (GpuSummary gpu in gpus)
+        {
+            if (gpu.Index == target.GpuIndex.Value)
+            {
+                return gpu;
+            }
+        }
+
+        return null;
     }
 
     internal static void Settle(string markerPath)
@@ -167,7 +236,7 @@ internal static class FanRestorePending
         return ReadPresence(SettledPath(markerPath));
     }
 
-    private static void Publish(string markerPath, IReadOnlyList<PendingTarget> added, bool replaceUnspecifiedGpus)
+    private static void Publish(string markerPath, IReadOnlyList<PendingTarget> added)
     {
         MarkerRead current = Read(markerPath);
         if (current.Status == MarkerStatus.Unknown)
@@ -175,16 +244,7 @@ internal static class FanRestorePending
             throw new IOException("The pending fan restore marker could not be read.");
         }
 
-        List<PendingTarget> targets = [];
-        foreach (PendingTarget target in current.Targets)
-        {
-            if (replaceUnspecifiedGpus && target.GpuIndex is null)
-            {
-                continue;
-            }
-
-            targets.Add(target);
-        }
+        List<PendingTarget> targets = [.. current.Targets];
 
         foreach (PendingTarget target in added)
         {
@@ -251,7 +311,20 @@ internal static class FanRestorePending
             builder.Append("gpu=");
             builder.Append(Format(target.GpuIndex));
             builder.Append(" cooler=");
-            builder.AppendLine(Format(target.CoolerId));
+            builder.Append(Format(target.CoolerId));
+            if (target.Pci is PciIdentifiers pci)
+            {
+                builder.Append(" pci=");
+                builder.Append(pci.DeviceId.ToString("X8", CultureInfo.InvariantCulture));
+                builder.Append(':');
+                builder.Append(pci.SubSystemId.ToString("X8", CultureInfo.InvariantCulture));
+                builder.Append(':');
+                builder.Append(pci.RevisionId.ToString("X8", CultureInfo.InvariantCulture));
+                builder.Append(':');
+                builder.Append(pci.ExtDeviceId.ToString("X8", CultureInfo.InvariantCulture));
+            }
+
+            builder.AppendLine();
         }
 
         return builder.ToString();
@@ -324,12 +397,16 @@ internal static class FanRestorePending
             }
 
             string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length != 2 || !parts[0].StartsWith("gpu=", StringComparison.Ordinal) || !parts[1].StartsWith("cooler=", StringComparison.Ordinal))
+            if (parts.Length is < 2 or > 3
+                || !parts[0].StartsWith("gpu=", StringComparison.Ordinal)
+                || !parts[1].StartsWith("cooler=", StringComparison.Ordinal)
+                || (parts.Length == 3 && !parts[2].StartsWith("pci=", StringComparison.Ordinal)))
             {
                 throw new FormatException("The pending fan restore marker is invalid.");
             }
 
-            targets.Add(new PendingTarget(ParseInt(parts[0]["gpu=".Length..]), ParseUInt(parts[1]["cooler=".Length..])));
+            PciIdentifiers? pci = parts.Length == 3 ? ParsePci(parts[2]["pci=".Length..]) : null;
+            targets.Add(new PendingTarget(ParseInt(parts[0]["gpu=".Length..]), ParseUInt(parts[1]["cooler=".Length..]), pci));
         }
 
         return targets;
@@ -353,6 +430,21 @@ internal static class FanRestorePending
         }
 
         return uint.Parse(value, CultureInfo.InvariantCulture);
+    }
+
+    private static PciIdentifiers ParsePci(string value)
+    {
+        string[] parts = value.Split(':');
+        if (parts.Length != 4)
+        {
+            throw new FormatException("The pending fan restore marker is invalid.");
+        }
+
+        return new PciIdentifiers(
+            uint.Parse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+            uint.Parse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+            uint.Parse(parts[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+            uint.Parse(parts[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture));
     }
 
     private static string Format(int? value)

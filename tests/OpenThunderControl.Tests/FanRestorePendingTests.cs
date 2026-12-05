@@ -1,3 +1,4 @@
+using OpenThunderControl.Models;
 using OpenThunderControl.Services;
 
 namespace OpenThunderControl.Tests;
@@ -50,20 +51,21 @@ public sealed class FanRestorePendingTests
     }
 
     [Fact]
-    public void CapturedGpusReplaceAnUnspecifiedTargetAndKeepANamedOne()
+    public void CapturedGpusKeepAnUnspecifiedTargetAndANamedOne()
     {
         using TempDir dir = new();
         string marker = Path.Combine(dir.Path, "fan-restore.pending");
         FanRestorePending.Mark(marker, null, null);
         FanRestorePending.Mark(marker, 3, 4);
-        FanRestorePending.MarkCaptured(marker, [0, 1], null);
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(0, PciA)], null);
 
         MarkerRead read = FanRestorePending.Read(marker);
         Assert.Equal(MarkerStatus.Present, read.Status);
         Assert.Equal(3, read.Targets.Count);
-        Assert.Equal(new PendingTarget(3, 4), read.Targets[0]);
-        Assert.Equal(new PendingTarget(0, null), read.Targets[1]);
-        Assert.Equal(new PendingTarget(1, null), read.Targets[2]);
+        Assert.Equal(new PendingTarget(null, null), read.Targets[0]);
+        Assert.Equal(new PendingTarget(3, 4), read.Targets[1]);
+        Assert.Equal(new PendingTarget(0, null, PciA), read.Targets[2]);
+        Assert.False(FanRestorePending.NamesEveryGpu(read.Targets));
         Assert.False(File.Exists(marker + ".tmp"));
     }
 
@@ -77,11 +79,11 @@ public sealed class FanRestorePendingTests
         Assert.Equal(MarkerStatus.Absent, FanRestorePending.Read(marker).Status);
         Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadSettled(marker));
 
-        FanRestorePending.MarkCaptured(marker, [0], null);
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(0, PciA)], null);
 
         MarkerRead read = FanRestorePending.Read(marker);
         Assert.Equal(MarkerStatus.Present, read.Status);
-        Assert.Equal(new PendingTarget(0, null), Assert.Single(read.Targets));
+        Assert.Equal(new PendingTarget(0, null, PciA), Assert.Single(read.Targets));
         Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadSettled(marker));
     }
 
@@ -114,6 +116,20 @@ public sealed class FanRestorePendingTests
     }
 
     [Fact]
+    public void ConfirmationFollowsPciIdentityWhenEnumerationOrderChanges()
+    {
+        PendingTarget captured = new(0, null, PciA);
+        GpuSummary reordered = Gpu(1, PciA, FanControlMode.Auto);
+        GpuSummary other = Gpu(0, PciB, FanControlMode.Manual);
+        Assert.True(FanRestorePending.CapturedFansAreAutomatic(captured, [other, reordered]));
+
+        GpuSummary missing = Gpu(0, PciB, FanControlMode.Auto);
+        Assert.False(FanRestorePending.CapturedFansAreAutomatic(captured, [missing]));
+        Assert.False(FanRestorePending.CapturedFansAreAutomatic(new PendingTarget(null, null), [reordered]));
+        Assert.False(FanRestorePending.CapturedFansAreAutomatic(captured, [reordered, Gpu(2, PciA, FanControlMode.Auto)]));
+    }
+
+    [Fact]
     public void AnUnnamedGpuIsNotACompleteInventory()
     {
         Assert.False(FanRestorePending.NamesEveryGpu([]));
@@ -131,6 +147,21 @@ public sealed class FanRestorePendingTests
         string blocked = Path.Combine(dir.Path, "blocked");
         Directory.CreateDirectory(blocked);
         Assert.Equal(MarkerStatus.Unknown, FanRestorePending.Read(blocked).Status);
+    }
+
+    private static readonly PciIdentifiers PciA = new(0x220410DE, 0x11111111, 0xA1, 0x2204);
+
+    private static readonly PciIdentifiers PciB = new(0x220410DE, 0x22222222, 0xA1, 0x2204);
+
+    private static GpuSummary Gpu(int index, PciIdentifiers pci, FanControlMode mode)
+    {
+        return new GpuSummary
+        {
+            Index = index,
+            Name = "GPU " + index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Pci = pci,
+            Fans = [new FanChannelState { CoolerId = 1, Mode = mode }]
+        };
     }
 
     private sealed class TempDir : IDisposable

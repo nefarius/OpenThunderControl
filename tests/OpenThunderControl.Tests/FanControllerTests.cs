@@ -20,6 +20,16 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void SessionCapturesThePciIdentityOfEachGpu()
+    {
+        using NvFanController controller = new(new FakeNvApiBackend());
+        using FanControlSession session = controller.BeginSession();
+        CapturedGpu captured = Assert.Single(session.CapturedGpus);
+        Assert.Equal(0, captured.Index);
+        Assert.Equal(new PciIdentifiers(0x220410DE, 0x1569F278, 0xA1, 0x2204), captured.Pci);
+    }
+
+    [Fact]
     public void SetDutyClampsAgainstReportedRange()
     {
         using NvFanController controller = new(new FakeNvApiBackend());
