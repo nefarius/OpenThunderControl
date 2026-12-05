@@ -17,8 +17,10 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - `otc set <percent>` — manual duty, optional `--hold` / `--duration` with automatic restore
 - `otc auto` — restore hardware automatic fan control
 - `otc fan-stop on|off` — enable or disable zero-RPM Fan Stop
-- `otc floor` — idle PWM floor plus linear ramp, restore on Ctrl+C / console close
+- `otc floor` — idle PWM floor plus linear ramp, restore on Ctrl+C / console close. With no curve flags this is the balanced profile: 35% below 45°C, linear ramp to 100% at 80°C, 83°C emergency, 2°C hysteresis
 - `otc curve --config <file.json>` — piecewise-linear temperature-to-duty loop
+- `otc run` — run a service config in the foreground
+- `otc service install|uninstall|start|stop|status` — Windows service (delayed auto-start, LocalSystem) that applies the config and restores automatic control on stop or shutdown
 - `--json` on query/set commands via a source-generated `System.Text.Json` context
 - NativeAOT / trim analyzers on every build; optional standalone `win-x64` publish
 
@@ -27,7 +29,8 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - Windows x64 only for live GPU control. There is no Linux NVAPI equivalent.
 - NVAPI fan-cooler structs are the private/partner layout used by ThunderMaster 4.18.0.4 and driver 621.x. A future NVIDIA driver can reject an incompatible struct version.
 - Fan Stop uses `ClientFanArbiters*`. Cards that only expose `ClientFanPolicies*` report that Fan Stop is unsupported.
-- Do not run ThunderMaster (or another fan controller) at the same time as `otc`.
+- Do not run ThunderMaster (or another fan controller) at the same time as `otc`. `set`, `auto`, `fan-stop`, `floor`, `curve`, and `run` refuse to start while another `otc` writer holds the fan lock. `otc status` stays read-only.
+- The Windows service runs as LocalSystem and is the supported way to keep the curve across logoff and shutdown. A console `otc floor` / `otc run` does not receive those control events.
 - This project is not affiliated with NVIDIA, Palit, or ThunderMaster.
 
 ## Supported systems / environment
@@ -37,6 +40,7 @@ The library is split from the CLI so the same controller can be reused. Hardware
 | Live GPU control | Windows 10/11 x64, NVIDIA display driver with `nvapi64.dll` in System32 |
 | Build / unit tests | .NET 10 SDK on Linux, macOS, or Windows |
 | NativeAOT publish | Windows x64 host (`-p:PublishAot=true -r win-x64`) |
+| Windows service | Windows 10/11 x64, elevated install, LocalSystem, delayed auto-start |
 | Architecture | x64 only (`nvapi64.dll`) |
 | GPU class | Discrete NVIDIA GPUs that implement Client Fan Coolers (Turing and later in practice) |
 
@@ -54,8 +58,34 @@ otc status
 otc set 60 --duration 10
 otc auto
 otc fan-stop off
-otc floor --min 35 --ramp-start 60 --ramp-end 80
+otc floor
+otc service install
 ```
+
+`otc floor` with no curve flags uses the balanced profile. Pass `--min` and the other curve flags to keep the older 60–80°C ramp.
+
+## Windows service
+
+Install from an elevated shell. This copies the current `otc.exe` to `%ProgramFiles%\OpenThunderControl\otc.exe`, seeds `%ProgramData%\OpenThunderControl\config.json` when that file is absent, and registers the `OpenThunderControl` service (delayed auto-start, restart after 5s / 15s / 30s).
+
+```powershell
+otc service install
+otc service status
+otc service stop
+otc service uninstall
+```
+
+| Path | Role |
+| --- | --- |
+| `%ProgramFiles%\OpenThunderControl\otc.exe` | Service binary |
+| `%ProgramData%\OpenThunderControl\config.json` | Active curve. Created from the balanced default, or from `--config`, unless the file already exists |
+| `%ProgramData%\OpenThunderControl\otc.log` | Log, rotated to `otc.log.1` at 1 MiB |
+
+`--reset-config` replaces the seeded config. `--no-start` registers the service without starting it. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
+
+The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document. `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C.
+
+`otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 
 `--hold` and `--duration` restore is **best-effort**, not guaranteed. On timeout, Ctrl+C, or console close, `otc` tries to write the captured policy back and falls back to hardware `auto` if that snapshot write fails. Incomplete restore is reported on stderr and exits `1`.
 
@@ -87,8 +117,14 @@ otc status [--gpu <idx>] [--json] [--no-color]
 otc set <percent> [--gpu <idx>] [--fan <id|all>] [--hold] [--duration <sec>] [--force] [--json]
 otc auto [--gpu <idx>] [--fan <id|all>] [--json]
 otc fan-stop <on|off> [--gpu <idx>] [--fan <id|all>] [--json]
-otc floor --min <pct> [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
+otc floor [--min <pct>] [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
 otc curve --config <path.json> [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
+otc run [--config <path.json>]
+otc service install [--config <path.json>] [--no-start] [--reset-config]
+otc service uninstall [--purge]
+otc service start
+otc service stop
+otc service status [--json]
 ```
 
 Exit codes: `0` success, `64` usage error, `1` runtime/NVAPI error.
@@ -133,4 +169,4 @@ NVIDIA, GeForce, RTX, and NVAPI are trademarks of NVIDIA Corporation. Palit and 
 - [LibreHardwareMonitor NvApi.cs](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/LibreHardwareMonitorLib/Interop/NvApi.cs) — Client Fan Coolers field layout
 - [NvAPIWrapper PrivateFanCoolersInfoV1](https://github.com/falahati/NvAPIWrapper) — Client Fan Coolers info entries
 - NVIDIA NVAPI / `nvapi64.dll` — runtime dispatch only; no NVIDIA SDK redistributable is included
-- CsWin32 (`Microsoft.Windows.CsWin32`) — generated `LoadLibraryEx`, `GetProcAddress`, `FreeLibrary`, `SetConsoleCtrlHandler`
+- CsWin32 (`Microsoft.Windows.CsWin32`) — generated `LoadLibraryEx`, `GetProcAddress`, `FreeLibrary`, `SetConsoleCtrlHandler`, and Service Control Manager calls

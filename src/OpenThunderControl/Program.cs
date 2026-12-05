@@ -37,19 +37,21 @@ internal static class Program
                     WriteReport(controller.Status(options.GpuIndex), options);
                     return ExitOk;
                 }),
-                "set" => RunSet(args[1..]),
-                "auto" => RunHardware(args[1..], (controller, options) =>
+                "set" => WithFanWriter(() => RunSet(args[1..])),
+                "auto" => WithFanWriter(() => RunHardware(args[1..], (controller, options) =>
                 {
                     WriteReport(controller.SetAuto(options.GpuIndex, options.CoolerId), options);
                     return ExitOk;
-                }),
-                "fan-stop" => RunFanStop(args[1..]),
-                "floor" => RunFloor(args[1..]),
-                "curve" => RunCurve(args[1..]),
+                })),
+                "fan-stop" => WithFanWriter(() => RunFanStop(args[1..])),
+                "floor" => WithFanWriter(() => RunFloor(args[1..])),
+                "curve" => WithFanWriter(() => RunCurve(args[1..])),
+                "run" => WithFanWriter(() => CliService.RunForeground(args[1..])),
+                "service" => CliService.Dispatch(args[1..]),
                 _ => Unknown(args[0])
             };
         }
-        catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException or ArgumentException or JsonException or FileNotFoundException)
+        catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException or ArgumentException or JsonException or FileNotFoundException or System.ComponentModel.Win32Exception)
         {
             Console.Error.WriteLine(ex.Message);
             return ExitRuntime;
@@ -139,18 +141,32 @@ internal static class Program
             return ExitUsage;
         }
 
-        if (options.MinDuty is null)
+        bool custom = options.MinDuty is not null
+            || options.MaxDuty is not null
+            || options.RampStartC is not null
+            || options.RampEndC is not null
+            || options.HysteresisC is not null;
+        CurveConfig config;
+        if (!custom)
         {
-            Console.Error.WriteLine("otc floor requires --min <percent>.");
-            return ExitUsage;
+            config = ServiceConfig.Default().Curve;
+        }
+        else
+        {
+            if (options.MinDuty is null)
+            {
+                Console.Error.WriteLine("otc floor requires --min <percent> when other curve flags are set.");
+                return ExitUsage;
+            }
+
+            config = CurveConfig.Floor(
+                options.MinDuty.Value,
+                options.RampStartC ?? 60,
+                options.RampEndC ?? 80,
+                options.MaxDuty ?? 100,
+                options.HysteresisC ?? 2);
         }
 
-        CurveConfig config = CurveConfig.Floor(
-            options.MinDuty.Value,
-            options.RampStartC ?? 60,
-            options.RampEndC ?? 80,
-            options.MaxDuty ?? 100,
-            options.HysteresisC ?? 2);
         CurveEvaluator.Validate(config);
         return RunHardware(options, (controller, parsed) => RunLoop(controller, parsed, config));
     }
@@ -373,6 +389,18 @@ internal static class Program
         }
     }
 
+    internal static int WithFanWriter(Func<int> action)
+    {
+        using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
+        if (gate is null)
+        {
+            Console.Error.WriteLine(FanWriterLock.BusyMessage);
+            return ExitRuntime;
+        }
+
+        return action();
+    }
+
     private static int RunHardware(string[] args, Func<NvFanController, CliOptions, int> action)
     {
         CliOptions options = ParseOptions(args);
@@ -501,10 +529,19 @@ internal static class Program
               otc set <percent> [--gpu n] [--fan id|all] [--hold] [--duration sec] [--force] [--json]
               otc auto [--gpu n] [--fan id|all] [--json]
               otc fan-stop <on|off> [--gpu n] [--fan id|all] [--json]
-              otc floor --min <pct> [--ramp-start C] [--ramp-end C] [--max pct] [--hysteresis C] [--interval sec] [--gpu n] [--fan id|all]
+              otc floor [--min <pct>] [--ramp-start C] [--ramp-end C] [--max pct] [--hysteresis C] [--interval sec] [--gpu n] [--fan id|all]
               otc curve --config <path.json> [--interval sec] [--gpu n] [--fan id|all]
+              otc run [--config <path.json>]
+              otc service install [--config <path.json>] [--no-start] [--reset-config]
+              otc service uninstall [--purge]
+              otc service start|stop
+              otc service status [--json]
+              otc service run [--config <path.json>]
 
+            With no curve flags, otc floor uses the balanced profile: 35% floor, ramp 45-80 C, 83 C emergency, 2 C hysteresis.
+            Explicit curve flags keep the previous defaults (ramp 60-80 C, emergency 90 C) and still require --min.
             --hold / --duration best-effort restore the previous fan policy on timeout, Ctrl+C, or console close.
+            set, auto, fan-stop, floor, curve, and run refuse to start while another otc writer owns the fans.
             """);
     }
 

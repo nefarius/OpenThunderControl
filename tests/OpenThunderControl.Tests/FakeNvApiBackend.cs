@@ -136,8 +136,16 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         return new PciIdentifiers(0x220410DE, 0x1569F278, 0xA1, 0x2204);
     }
 
+    public int FailTemperatureReads { get; set; }
+
     public int? GetGpuTemperatureC(nint gpu)
     {
+        if (FailTemperatureReads > 0)
+        {
+            FailTemperatureReads--;
+            throw new NvApiException("GPU temperature read failed.");
+        }
+
         return Gpu(gpu).TemperatureC;
     }
 

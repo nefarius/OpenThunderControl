@@ -1,0 +1,191 @@
+using System.Runtime.Versioning;
+
+using OpenThunderControl.Models;
+using OpenThunderControl.Native;
+using OpenThunderControl.Services;
+
+namespace OpenThunderControl;
+
+internal static class CliService
+{
+    public static int Dispatch(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        string command = args[0].ToLowerInvariant();
+        ServiceFlags flags = Parse(args[1..]);
+        if (flags.Help)
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        if (flags.Error is string error)
+        {
+            Console.Error.WriteLine(error);
+            return 64;
+        }
+
+        if (!OperatingSystem.IsWindowsVersionAtLeast(5, 1, 2600))
+        {
+            Console.Error.WriteLine("The OpenThunderControl Windows service requires Windows.");
+            return 1;
+        }
+
+        return DispatchWindows(command, flags);
+    }
+
+    [SupportedOSPlatform("windows5.1.2600")]
+    private static int DispatchWindows(string command, ServiceFlags flags)
+    {
+        return command switch
+        {
+            "install" => Invoke(() => WindowsServiceManager.Install(flags.ConfigPath, start: !flags.NoStart, resetConfig: flags.ResetConfig)),
+            "uninstall" => Invoke(() => WindowsServiceManager.Uninstall(flags.Purge)),
+            "start" => Invoke(WindowsServiceManager.Start),
+            "stop" => Invoke(WindowsServiceManager.Stop),
+            "status" => Status(flags.Json),
+            "run" => RunService(flags.ConfigPath),
+            _ => Unknown(command)
+        };
+    }
+
+    public static int RunForeground(string[] args)
+    {
+        ServiceFlags flags = Parse(args);
+        if (flags.Help)
+        {
+            Console.WriteLine("Usage: otc run [--config <path.json>]");
+            return 0;
+        }
+
+        if (flags.Error is string error)
+        {
+            Console.Error.WriteLine(error);
+            return 64;
+        }
+
+        return RunCurve(flags.ConfigPath);
+    }
+
+    [SupportedOSPlatform("windows5.1.2600")]
+    private static int Status(bool json)
+    {
+        ServiceStatusReport report = WindowsServiceManager.Status();
+        ConsoleRenderer.WriteServiceStatus(report, Console.Out, json);
+        return 0;
+    }
+
+    [SupportedOSPlatform("windows5.1.2600")]
+    private static int RunService(string? configPath)
+    {
+        WindowsServiceHost.Run(configPath);
+        return 0;
+    }
+
+    private static int RunCurve(string? configPath)
+    {
+        ServiceConfig config = ServiceConfig.Load(configPath ?? OtcPaths.ConfigPath);
+        using CancellationTokenSource cancel = new();
+        Console.CancelKeyPress += (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancel.Cancel();
+        };
+        Console.Error.WriteLine("Fan curve active. Ctrl+C restores the previous fan policy.");
+        try
+        {
+            FanControlRunner runner = new(() => new NvFanController(), Console.Error.WriteLine);
+            runner.Run(config, cancel.Token);
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            return 0;
+        }
+    }
+
+    private static int Invoke(Action action)
+    {
+        action();
+        return 0;
+    }
+
+    private static int Unknown(string command)
+    {
+        Console.Error.WriteLine($"Unknown service command '{command}'.");
+        PrintUsage();
+        return 64;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine(
+            """
+            Usage:
+              otc service install [--config <path.json>] [--no-start] [--reset-config]
+              otc service uninstall [--purge]
+              otc service start
+              otc service stop
+              otc service status [--json]
+              otc service run [--config <path.json>]
+            """);
+    }
+
+    private static ServiceFlags Parse(string[] args)
+    {
+        ServiceFlags flags = new();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            bool haveNext = i + 1 < args.Length;
+            switch (arg)
+            {
+                case "--config" when haveNext:
+                    flags.ConfigPath = args[++i];
+                    break;
+                case "--no-start":
+                    flags.NoStart = true;
+                    break;
+                case "--reset-config":
+                    flags.ResetConfig = true;
+                    break;
+                case "--purge":
+                    flags.Purge = true;
+                    break;
+                case "--json":
+                    flags.Json = true;
+                    break;
+                case "-h" or "--help":
+                    flags.Help = true;
+                    return flags;
+                default:
+                    flags.Error = $"Unrecognized argument '{arg}'.";
+                    return flags;
+            }
+        }
+
+        return flags;
+    }
+
+    private sealed class ServiceFlags
+    {
+        public string? ConfigPath { get; set; }
+
+        public bool NoStart { get; set; }
+
+        public bool ResetConfig { get; set; }
+
+        public bool Purge { get; set; }
+
+        public bool Json { get; set; }
+
+        public bool Help { get; set; }
+
+        public string? Error { get; set; }
+    }
+}

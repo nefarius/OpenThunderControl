@@ -1,8 +1,8 @@
 {
   "minDuty": 35,
   "maxDuty": 100,
-  "rampStartC": 60,
+  "rampStartC": 45,
   "rampEndC": 80,
   "hysteresisC": 2,
-  "emergencyC": 90
+  "emergencyC": 83
 }

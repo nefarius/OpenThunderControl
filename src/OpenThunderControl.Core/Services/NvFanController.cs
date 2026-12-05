@@ -134,9 +134,14 @@ public sealed class NvFanController : IDisposable
         return StatusAfterWrite(gpuIndex);
     }
 
-    public StatusReport SetFanStop(bool enabled, int? gpuIndex = null, uint? coolerId = null)
+    public StatusReport SetFanStop(
+        bool enabled,
+        int? gpuIndex = null,
+        uint? coolerId = null,
+        FanControlSession? session = null)
     {
-        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> live = SelectLiveGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> gpus = session is null ? live : session.BindToCapturedHandles(live);
         Dictionary<int, IReadOnlyList<ArbiterControlEntry>> planned = [];
         foreach (GpuHandleInfo gpu in gpus)
         {
@@ -167,12 +172,28 @@ public sealed class NvFanController : IDisposable
             planned[gpu.Index] = next;
         }
 
-        WriteEach(
-            gpus,
-            "Fan Stop write",
-            $"Re-run '{WithFan($"otc fan-stop {(enabled ? "on" : "off")}", coolerId)}' to apply the same setting everywhere.",
-            gpu => _backend.SetFanArbitersControl(gpu.Handle, planned[gpu.Index]));
-        return StatusAfterWrite(gpuIndex);
+        if (session is not null)
+        {
+            session.ExecuteWrite(
+                this,
+                live,
+                coolerId,
+                liveGpu =>
+                {
+                    GpuHandleInfo bound = gpus.First(gpu => gpu.Index == liveGpu.Index);
+                    _backend.SetFanArbitersControl(bound.Handle, planned[bound.Index]);
+                });
+        }
+        else
+        {
+            WriteEach(
+                gpus,
+                "Fan Stop write",
+                $"Re-run '{WithFan($"otc fan-stop {(enabled ? "on" : "off")}", coolerId)}' to apply the same setting everywhere.",
+                gpu => _backend.SetFanArbitersControl(gpu.Handle, planned[gpu.Index]));
+        }
+
+        return StatusAfterWrite(gpuIndex, session);
     }
 
     private static string WithFan(string command, uint? coolerId) =>
