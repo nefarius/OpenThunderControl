@@ -247,7 +247,7 @@ public sealed class FanControllerTests
     }
 
     [Fact]
-    public void RetriedRestoreClearsFallbackOnceThePreviousPolicyIsWritten()
+    public void RetriedArbiterRestoreLeavesAutoFallbackInPlace()
     {
         FakeNvApiBackend backend = new();
         using NvFanController controller = new(backend);
@@ -267,14 +267,55 @@ public sealed class FanControllerTests
 
         backend.FailSetArbiters = false;
         RestoreResult retried = session.Restore();
-        Assert.True(retried.PreviousPolicy);
-        Assert.False(retried.AutoFallback);
+        Assert.False(retried.PreviousPolicy);
+        Assert.True(retried.AutoFallback);
         Assert.True(session.IsRestored);
-        Assert.All(controller.Status().Gpus.Single().Fans, fan =>
-        {
-            Assert.Equal(FanControlMode.Manual, fan.Mode);
-            Assert.Equal(70u, fan.DutyPercent);
-        });
+        Assert.All(controller.Status().Gpus.Single().Fans, fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        Assert.NotNull(backend.Arbiters);
+        Assert.All(backend.Arbiters, entry => Assert.True(entry.FanStopEnabled));
+    }
+
+    [Fact]
+    public void AutoFallbackLeavesCoolersThatAppearedAfterCapture()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        _ = controller.SetDuty(55, session: session);
+        backend.AddCooler(3);
+        _ = controller.SetDuty(40, coolerId: 3);
+        backend.SetControlFailures.Enqueue(true);
+        backend.SetControlFailures.Enqueue(false);
+
+        RestoreResult restored = session.Restore();
+        Assert.True(restored.AutoFallback);
+        Assert.All(
+            controller.Status().Gpus.Single().Fans.Where(fan => fan.CoolerId != 3),
+            fan => Assert.Equal(FanControlMode.Auto, fan.Mode));
+        FanChannelState added = controller.Status().Gpus.Single().Fans.Single(fan => fan.CoolerId == 3);
+        Assert.Equal(FanControlMode.Manual, added.Mode);
+        Assert.Equal(40u, added.DutyPercent);
+    }
+
+    [Fact]
+    public void RecoveryHintsKeepTheSelectedFan()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        using NvFanController controller = new(backend);
+        backend.SetControlFailures.Enqueue(false);
+        backend.SetControlFailures.Enqueue(true);
+        NvApiException duty = Assert.Throws<NvApiException>(() => controller.SetDuty(55, coolerId: 1));
+        Assert.Contains("otc auto --fan 1", duty.Message);
+
+        backend.SetControlFailures.Enqueue(false);
+        backend.SetControlFailures.Enqueue(true);
+        NvApiException auto = Assert.Throws<NvApiException>(() => controller.SetAuto(coolerId: 2));
+        Assert.Contains("otc auto --fan 2", auto.Message);
+
+        backend.FailSetArbitersOnCall = 2;
+        NvApiException stop = Assert.Throws<NvApiException>(() => controller.SetFanStop(false, coolerId: 1));
+        Assert.Contains("otc fan-stop off --fan 1", stop.Message);
     }
 
     [Fact]
