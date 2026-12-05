@@ -121,12 +121,25 @@ public sealed class FanRestorePendingTests
         PendingTarget captured = new(0, null, PciA);
         GpuSummary reordered = Gpu(1, PciA, FanControlMode.Auto);
         GpuSummary other = Gpu(0, PciB, FanControlMode.Manual);
-        Assert.True(FanRestorePending.CapturedFansAreAutomatic(captured, [other, reordered]));
+        Assert.True(FanRestorePending.AllCapturedFansAreAutomatic([captured], [other, reordered]));
 
         GpuSummary missing = Gpu(0, PciB, FanControlMode.Auto);
-        Assert.False(FanRestorePending.CapturedFansAreAutomatic(captured, [missing]));
-        Assert.False(FanRestorePending.CapturedFansAreAutomatic(new PendingTarget(null, null), [reordered]));
-        Assert.False(FanRestorePending.CapturedFansAreAutomatic(captured, [reordered, Gpu(2, PciA, FanControlMode.Auto)]));
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([captured], [missing]));
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([new PendingTarget(null, null)], [reordered]));
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([captured], [reordered, Gpu(2, PciA, FanControlMode.Auto)]));
+
+        PendingTarget firstTwin = new(0, null, PciA);
+        PendingTarget secondTwin = new(1, null, PciA);
+        GpuSummary remainingTwin = Gpu(0, PciA, FanControlMode.Auto);
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([firstTwin, secondTwin], [remainingTwin]));
+        Assert.True(FanRestorePending.AllCapturedFansAreAutomatic(
+            [firstTwin, secondTwin],
+            [Gpu(0, PciA, FanControlMode.Auto), Gpu(1, PciA, FanControlMode.Auto)]));
+
+        PendingTarget legacy = new(0, null);
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([legacy], [Gpu(0, PciB, FanControlMode.Auto), Gpu(1, PciA, FanControlMode.Manual)]));
+        Assert.True(FanRestorePending.AllCapturedFansAreAutomatic([legacy], [Gpu(0, PciA, FanControlMode.Auto)]));
+        Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([new PendingTarget(1, null)], [Gpu(0, PciA, FanControlMode.Auto)]));
     }
 
     [Fact]

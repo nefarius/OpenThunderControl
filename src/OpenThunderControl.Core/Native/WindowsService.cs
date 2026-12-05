@@ -699,16 +699,7 @@ public static partial class WindowsServiceManager
         try
         {
             using NvFanController controller = new();
-            IReadOnlyList<GpuSummary> gpus = controller.Status(null).Gpus;
-            foreach (PendingTarget target in targets)
-            {
-                if (!FanRestorePending.CapturedFansAreAutomatic(target, gpus))
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return FanRestorePending.AllCapturedFansAreAutomatic(targets, controller.Status(null).Gpus);
         }
         catch (Exception)
         {

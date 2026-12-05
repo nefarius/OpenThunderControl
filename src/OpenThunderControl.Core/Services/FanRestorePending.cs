@@ -160,18 +160,91 @@ internal static class FanRestorePending
         Publish(markerPath, added);
     }
 
-    internal static bool CapturedFansAreAutomatic(PendingTarget target, IReadOnlyList<GpuSummary> gpus)
+    internal static bool AllCapturedFansAreAutomatic(IReadOnlyList<PendingTarget> targets, IReadOnlyList<GpuSummary> gpus)
     {
-        GpuSummary? gpu = MatchGpu(target, gpus);
-        if (gpu is null)
+        if (targets.Count == 0)
         {
             return false;
         }
 
+        foreach (PendingTarget target in targets)
+        {
+            if (target.GpuIndex is null)
+            {
+                return false;
+            }
+        }
+
+        foreach (PendingTarget target in targets)
+        {
+            if (target.Pci is not null)
+            {
+                continue;
+            }
+
+            // An index without a PCI identity can name a different GPU once more than one card is enumerated.
+            if (gpus.Count != 1 || gpus[0].Index != target.GpuIndex || !FansAreAutomatic(gpus[0], target.CoolerId))
+            {
+                return false;
+            }
+        }
+
+        Dictionary<PciIdentifiers, int> expected = [];
+        Dictionary<PciIdentifiers, List<PendingTarget>> grouped = [];
+        foreach (PendingTarget target in targets)
+        {
+            if (target.Pci is not PciIdentifiers pci)
+            {
+                continue;
+            }
+
+            expected[pci] = expected.TryGetValue(pci, out int count) ? count + 1 : 1;
+            if (!grouped.TryGetValue(pci, out List<PendingTarget>? group))
+            {
+                group = [];
+                grouped[pci] = group;
+            }
+
+            group.Add(target);
+        }
+
+        foreach ((PciIdentifiers pci, int count) in expected)
+        {
+            List<GpuSummary> live = [];
+            foreach (GpuSummary gpu in gpus)
+            {
+                if (gpu.Pci == pci)
+                {
+                    live.Add(gpu);
+                }
+            }
+
+            if (live.Count != count)
+            {
+                return false;
+            }
+
+            foreach (GpuSummary gpu in live)
+            {
+                foreach (PendingTarget target in grouped[pci])
+                {
+                    if (!FansAreAutomatic(gpu, target.CoolerId))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool FansAreAutomatic(GpuSummary gpu, uint? coolerId)
+    {
         bool any = false;
         foreach (FanChannelState fan in gpu.Fans)
         {
-            if (target.CoolerId is uint selected && fan.CoolerId != selected)
+            if (coolerId is uint selected && fan.CoolerId != selected)
             {
                 continue;
             }
@@ -184,45 +257,6 @@ internal static class FanRestorePending
         }
 
         return any;
-    }
-
-    private static GpuSummary? MatchGpu(PendingTarget target, IReadOnlyList<GpuSummary> gpus)
-    {
-        if (target.GpuIndex is null)
-        {
-            return null;
-        }
-
-        if (target.Pci is PciIdentifiers pci)
-        {
-            GpuSummary? found = null;
-            foreach (GpuSummary gpu in gpus)
-            {
-                if (gpu.Pci != pci)
-                {
-                    continue;
-                }
-
-                if (found is not null)
-                {
-                    return null;
-                }
-
-                found = gpu;
-            }
-
-            return found;
-        }
-
-        foreach (GpuSummary gpu in gpus)
-        {
-            if (gpu.Index == target.GpuIndex.Value)
-            {
-                return gpu;
-            }
-        }
-
-        return null;
     }
 
     internal static void Settle(string markerPath)
