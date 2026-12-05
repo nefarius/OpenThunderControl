@@ -107,17 +107,23 @@ otc service uninstall
 - A recorded cooler that is not automatic blocks the command. `otc auto` clears that block only when it leaves those recorded coolers automatic.
 - An unreadable marker or an unreadable confirmation record stops the command before any hardware check. `otc auto` does not fix either of those.
 - After the recorded coolers are confirmed, the command stores that confirmation and removes the marker. A later stop or uninstall accepts it even when the service's last exit code is still 1. Exit code 1 with neither a marker nor a confirmation still refuses, because those coolers were never recorded.
-- A marker entry that does not name a GPU is never confirmed, and no command removes it. Stop and uninstall keep refusing while `fan-restore.pending` contains that entry. `otc service stop` reports that failure, keeps the service disabled for 30 seconds, and then restores the previous start type. A queued recovery restart can launch after that. Disable the service and leave it disabled until the marker file is gone:
+- A marker entry that does not name a GPU is never confirmed, and no command removes it. Stop and uninstall keep refusing while `fan-restore.pending` contains that entry. `otc service stop` reports that failure, keeps the service disabled for 30 seconds, and then restores the previous start type. A queued recovery restart can launch after that. Disable the service first and leave it disabled until the marker file is gone. `sc.exe stop` can return while the state is still `STOP_PENDING`. Query until `STATE` is `STOPPED` before `otc auto`. Until then the service can still hold the fan-writer lock, and `otc auto` fails.
 
   ```bat
   sc.exe config OpenThunderControl start= disabled
   sc.exe stop OpenThunderControl
+  sc.exe query OpenThunderControl
+  ```
+
+  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
+
+  ```bat
   otc auto
   del /f /q "%ProgramData%\OpenThunderControl\fan-restore.pending"
   sc.exe config OpenThunderControl start= delayed-auto
   ```
 
-  `sc.exe stop` applies when the service is running. `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install. If the service's last exit code is still 1 and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
+  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1 and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
 - If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
 - A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
 
