@@ -525,52 +525,19 @@ public static partial class WindowsServiceManager
 
     private static void WithServiceControl(Action action)
     {
-        using Mutex control = OpenServiceControlMutex();
-        bool held = false;
+        using FileStream control = ServiceControlLock.Acquire(
+            ServiceControlLock.PathFor(OtcPaths.InstallDirectory),
+            TimeSpan.FromSeconds(90),
+            path => GrantAdministratorsAndSystem(path, directory: false));
         try
         {
-            try
-            {
-                held = control.WaitOne(TimeSpan.FromSeconds(90));
-            }
-            catch (AbandonedMutexException)
-            {
-                held = true;
-            }
-
-            if (!held)
-            {
-                throw new NvApiException(
-                    "Another OpenThunderControl service install, stop, or uninstall is still updating the service.");
-            }
-
             action();
         }
         finally
         {
-            if (held)
-            {
-                control.ReleaseMutex();
-            }
+            control.Dispose();
+            TryDeleteInstallDirectory();
         }
-    }
-
-    private static Mutex OpenServiceControlMutex()
-    {
-        MutexSecurity security = new();
-        foreach (WellKnownSidType principal in new[]
-                 {
-                     WellKnownSidType.BuiltinAdministratorsSid,
-                     WellKnownSidType.LocalSystemSid
-                 })
-        {
-            security.AddAccessRule(new MutexAccessRule(
-                new SecurityIdentifier(principal, null),
-                MutexRights.FullControl,
-                AccessControlType.Allow));
-        }
-
-        return MutexAcl.Create(false, @"Global\OpenThunderControl.ServiceControl", out _, security);
     }
 
     private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
@@ -901,8 +868,9 @@ public static partial class WindowsServiceManager
             UseShellExecute = false,
             WindowStyle = ProcessWindowStyle.Hidden
         };
+        string lockPath = ServiceControlLock.PathFor(OtcPaths.InstallDirectory);
         cleanup.Arguments =
-            $"/d /s /c \"ping -n 3 127.0.0.1 >nul & del /f /q \"{retired}\" & rmdir \"{OtcPaths.InstallDirectory}\"\"";
+            $"/d /s /c \"ping -n 3 127.0.0.1 >nul & del /f /q \"{retired}\" & del /f /q \"{lockPath}\" & rmdir \"{OtcPaths.InstallDirectory}\"\"";
         _ = Process.Start(cleanup);
     }
 
