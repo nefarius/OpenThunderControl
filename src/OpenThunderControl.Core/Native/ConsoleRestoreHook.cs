@@ -11,12 +11,20 @@ public static class ConsoleRestoreHook
 {
     private static Action? s_restore;
     private static bool s_windowsRegistered;
+    private static bool s_handleCancel = true;
+    private static bool s_cancelRegistered;
 
-    public static void Register(Action restore)
+    public static void Register(Action restore, bool handleCancelKey = true)
     {
         ArgumentNullException.ThrowIfNull(restore);
         s_restore = restore;
-        Console.CancelKeyPress += OnCancel;
+        s_handleCancel = handleCancelKey;
+        if (handleCancelKey)
+        {
+            Console.CancelKeyPress += OnCancel;
+            s_cancelRegistered = true;
+        }
+
         AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
         if (OperatingSystem.IsWindowsVersionAtLeast(5, 1, 2600))
@@ -27,7 +35,13 @@ public static class ConsoleRestoreHook
 
     public static void Unregister()
     {
-        Console.CancelKeyPress -= OnCancel;
+        if (s_cancelRegistered)
+        {
+            Console.CancelKeyPress -= OnCancel;
+            s_cancelRegistered = false;
+        }
+
+        s_handleCancel = true;
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         if (OperatingSystem.IsWindowsVersionAtLeast(5, 1, 2600))
         {
@@ -86,6 +100,11 @@ public static class ConsoleRestoreHook
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static BOOL WindowsHandler(uint ctrlType)
     {
+        if (!s_handleCancel && ctrlType is 0 or 1)
+        {
+            return false;
+        }
+
         InvokeRestore();
         return true;
     }

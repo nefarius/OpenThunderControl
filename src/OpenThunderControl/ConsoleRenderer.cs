@@ -33,6 +33,20 @@ internal static class ConsoleRenderer
         writer.WriteLine(System.Text.Json.JsonSerializer.Serialize(report, OtcJsonContext.Default.StatusReport));
     }
 
+    public static void WriteServiceStatus(ServiceStatusReport report, TextWriter writer, bool json)
+    {
+        if (json)
+        {
+            writer.WriteLine(System.Text.Json.JsonSerializer.Serialize(report, OtcJsonContext.Default.ServiceStatusReport));
+            return;
+        }
+
+        writer.WriteLine($"State: {report.State}");
+        writer.WriteLine($"Binary: {report.BinaryPath ?? "n/a"}");
+        writer.WriteLine($"Config: {report.ConfigPath}");
+        writer.WriteLine($"Log: {report.LogPath}");
+    }
+
     private static void Write(TextWriter writer, bool useColor, ConsoleColor color, string text)
     {
         if (useColor && !Console.IsOutputRedirected)

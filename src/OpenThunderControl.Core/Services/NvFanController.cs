@@ -65,6 +65,65 @@ public sealed class NvFanController : IDisposable
         return new StatusReport { Gpus = gpus };
     }
 
+    internal IReadOnlyList<GpuSummary> ReadConfirmationInventory(IReadOnlyList<PendingTarget> targets)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        HashSet<PciIdentifiers> neededPci = [];
+        HashSet<int> neededIndexes = [];
+        foreach (PendingTarget target in targets)
+        {
+            if (target.Pci is PciIdentifiers pci)
+            {
+                neededPci.Add(pci);
+            }
+            else if (target.GpuIndex is int index)
+            {
+                neededIndexes.Add(index);
+            }
+        }
+
+        List<GpuSummary> inventory = [];
+        foreach (GpuHandleInfo gpu in _backend.EnumerateGpus())
+        {
+            PciIdentifiers pci = _backend.GetPciIds(gpu.Handle);
+            bool selected = neededPci.Contains(pci) || neededIndexes.Contains(gpu.Index);
+            inventory.Add(new GpuSummary
+            {
+                Index = gpu.Index,
+                Name = selected ? _backend.GetFullName(gpu.Handle) : string.Empty,
+                Pci = pci,
+                Fans = selected ? ReadFans(gpu.Handle) : []
+            });
+        }
+
+        return inventory;
+    }
+
+    private List<FanChannelState> ReadFans(nint gpu)
+    {
+        IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu);
+        IReadOnlyList<CoolerControlEntry> control = _backend.GetFanControl(gpu);
+        Dictionary<uint, CoolerControlEntry> controlById = control.ToDictionary(entry => entry.CoolerId);
+        List<FanChannelState> fans = [];
+        foreach (CoolerStatusEntry entry in status)
+        {
+            controlById.TryGetValue(entry.CoolerId, out CoolerControlEntry? controlEntry);
+            fans.Add(new FanChannelState
+            {
+                CoolerId = entry.CoolerId,
+                // A missing control entry is not evidence that the cooler is automatic.
+                Mode = controlEntry?.Mode ?? FanControlMode.Manual,
+                Rpm = entry.Rpm,
+                DutyPercent = entry.CurrentLevel,
+                TargetPercent = controlEntry?.Level ?? entry.CurrentLevel,
+                MinPercent = entry.MinLevel,
+                MaxPercent = entry.MaxLevel
+            });
+        }
+
+        return fans;
+    }
+
     public StatusReport SetDuty(
         uint percent,
         int? gpuIndex = null,
@@ -134,9 +193,17 @@ public sealed class NvFanController : IDisposable
         return StatusAfterWrite(gpuIndex);
     }
 
-    public StatusReport SetFanStop(bool enabled, int? gpuIndex = null, uint? coolerId = null)
+    /// <summary>
+    /// Sets Fan Stop. A session argument is accepted only when that session captured the previous Fan Stop state.
+    /// </summary>
+    public StatusReport SetFanStop(
+        bool enabled,
+        int? gpuIndex = null,
+        uint? coolerId = null,
+        FanControlSession? session = null)
     {
-        IReadOnlyList<GpuHandleInfo> gpus = SelectGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> live = SelectLiveGpus(gpuIndex);
+        IReadOnlyList<GpuHandleInfo> gpus = session is null ? live : session.BindToCapturedHandles(live);
         Dictionary<int, IReadOnlyList<ArbiterControlEntry>> planned = [];
         foreach (GpuHandleInfo gpu in gpus)
         {
@@ -167,12 +234,29 @@ public sealed class NvFanController : IDisposable
             planned[gpu.Index] = next;
         }
 
-        WriteEach(
-            gpus,
-            "Fan Stop write",
-            $"Re-run '{WithFan($"otc fan-stop {(enabled ? "on" : "off")}", coolerId)}' to apply the same setting everywhere.",
-            gpu => _backend.SetFanArbitersControl(gpu.Handle, planned[gpu.Index]));
-        return StatusAfterWrite(gpuIndex);
+        if (session is not null)
+        {
+            session.RequireCapturedArbiters(gpus);
+            session.ExecuteWrite(
+                this,
+                live,
+                coolerId,
+                liveGpu =>
+                {
+                    GpuHandleInfo bound = gpus.First(gpu => gpu.Index == liveGpu.Index);
+                    _backend.SetFanArbitersControl(bound.Handle, planned[bound.Index]);
+                });
+        }
+        else
+        {
+            WriteEach(
+                gpus,
+                "Fan Stop write",
+                $"Re-run '{WithFan($"otc fan-stop {(enabled ? "on" : "off")}", coolerId)}' to apply the same setting everywhere.",
+                gpu => _backend.SetFanArbitersControl(gpu.Handle, planned[gpu.Index]));
+        }
+
+        return StatusAfterWrite(gpuIndex, session);
     }
 
     private static string WithFan(string command, uint? coolerId) =>
@@ -224,18 +308,26 @@ public sealed class NvFanController : IDisposable
     public FanControlSession BeginSession(int? gpuIndex = null, uint? coolerId = null, bool restoreArbiters = false)
     {
         List<FanSnapshot> snapshots = [];
+        List<CapturedGpu> captured = [];
         foreach (GpuHandleInfo gpu in SelectGpus(gpuIndex))
         {
+            IReadOnlyList<CoolerControlEntry> control = _backend.GetFanControl(gpu.Handle);
+            if (coolerId is uint id && !control.Any(entry => entry.CoolerId == id))
+            {
+                throw new NvApiException($"GPU {gpu.Index} has no cooler {id}.");
+            }
+
+            captured.Add(new CapturedGpu(gpu.Index, _backend.GetPciIds(gpu.Handle)));
             snapshots.Add(new FanSnapshot(
                 gpu.Index,
                 gpu.Handle,
-                _backend.GetFanControl(gpu.Handle),
+                control,
                 restoreArbiters ? _backend.GetFanArbitersControl(gpu.Handle) : null,
                 coolerId,
                 restoreArbiters));
         }
 
-        return new FanControlSession(this, _backend, snapshots);
+        return new FanControlSession(this, _backend, snapshots, captured);
     }
 
     public int ApplyCurveDuty(
@@ -476,19 +568,42 @@ public sealed class FanControlSession : IDisposable
     private readonly NvFanController _owner;
     private readonly INvApiBackend _backend;
     private readonly IReadOnlyList<FanSnapshot> _snapshots;
+    private readonly IReadOnlyList<CapturedGpu> _capturedGpus;
     private readonly object _restoreGate = new();
     private readonly HashSet<int> _changedGpus = [];
     private readonly HashSet<int> _fallbackGpus = [];
     private readonly HashSet<int> _controlRestoredGpus = [];
     private bool _restoreStarted;
+    private bool _forceAutomatic;
     private bool _restoreCompleted;
     private RestoreResult _lastRestore = RestoreResult.NotAttempted;
 
-    internal FanControlSession(NvFanController owner, INvApiBackend backend, IReadOnlyList<FanSnapshot> snapshots)
+    internal FanControlSession(
+        NvFanController owner,
+        INvApiBackend backend,
+        IReadOnlyList<FanSnapshot> snapshots,
+        IReadOnlyList<CapturedGpu> capturedGpus)
     {
         _owner = owner;
         _backend = backend;
         _snapshots = snapshots;
+        _capturedGpus = capturedGpus;
+    }
+
+    internal IReadOnlyList<CapturedGpu> CapturedGpus => _capturedGpus;
+
+    public IReadOnlyList<int> CapturedGpuIndexes
+    {
+        get
+        {
+            int[] indexes = new int[_snapshots.Count];
+            for (int i = 0; i < _snapshots.Count; i++)
+            {
+                indexes[i] = _snapshots[i].GpuIndex;
+            }
+
+            return indexes;
+        }
     }
 
     public bool IsRestored
@@ -640,7 +755,20 @@ public sealed class FanControlSession : IDisposable
         return bound;
     }
 
-    public RestoreResult Restore()
+    internal void RequireCapturedArbiters(IReadOnlyList<GpuHandleInfo> gpus)
+    {
+        foreach (GpuHandleInfo gpu in gpus)
+        {
+            FanSnapshot? snapshot = _snapshots.FirstOrDefault(item => item.GpuIndex == gpu.Index);
+            if (snapshot is null || !snapshot.RestoreArbiters)
+            {
+                throw new NvApiException(
+                    $"GPU {gpu.Index} Fan Stop cannot be changed through a session that did not capture the previous Fan Stop state.");
+            }
+        }
+    }
+
+    public RestoreResult Restore(bool forceAutomatic = false)
     {
         lock (_restoreGate)
         {
@@ -649,8 +777,17 @@ public sealed class FanControlSession : IDisposable
                 return _lastRestore;
             }
 
+            if (_restoreStarted)
+            {
+                forceAutomatic = _forceAutomatic;
+            }
+            else
+            {
+                _forceAutomatic = forceAutomatic;
+            }
+
             _restoreStarted = true;
-            if (_changedGpus.Count == 0)
+            if (!forceAutomatic && _changedGpus.Count == 0)
             {
                 bool retainedFallback = _fallbackGpus.Count > 0;
                 _lastRestore = new RestoreResult(true, !retainedFallback, retainedFallback, false, null);
@@ -658,13 +795,13 @@ public sealed class FanControlSession : IDisposable
                 return _lastRestore;
             }
 
-            bool previousOk = true;
+            bool previousOk = !forceAutomatic;
             bool failed = false;
             List<string> errors = [];
 
             foreach (FanSnapshot snapshot in _snapshots)
             {
-                if (!_changedGpus.Contains(snapshot.GpuIndex))
+                if (!forceAutomatic && !_changedGpus.Contains(snapshot.GpuIndex))
                 {
                     continue;
                 }
@@ -679,6 +816,20 @@ public sealed class FanControlSession : IDisposable
                         if (mergeError is not null)
                         {
                             errors.Add(mergeError);
+                        }
+                    }
+                    else if (forceAutomatic)
+                    {
+                        try
+                        {
+                            _backend.SetFanControl(snapshot.Handle, ToAuto(toWrite, snapshot));
+                            _fallbackGpus.Add(snapshot.GpuIndex);
+                            _controlRestoredGpus.Add(snapshot.GpuIndex);
+                        }
+                        catch (Exception ex)
+                        {
+                            gpuFailed = true;
+                            errors.Add($"GPU {snapshot.GpuIndex} automatic restore failed ({ex.Message}).");
                         }
                     }
                     else
@@ -713,6 +864,10 @@ public sealed class FanControlSession : IDisposable
                 if (!gpuFailed)
                 {
                     _changedGpus.Remove(snapshot.GpuIndex);
+                }
+                else if (forceAutomatic)
+                {
+                    _changedGpus.Add(snapshot.GpuIndex);
                 }
             }
 

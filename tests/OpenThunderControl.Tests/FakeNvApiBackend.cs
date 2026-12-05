@@ -32,6 +32,8 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         ];
 
         public int TemperatureC { get; set; } = 52;
+
+        public PciIdentifiers Pci { get; set; } = new(0x220410DE, 0x1569F278, 0xA1, 0x2204);
     }
 
     private readonly List<GpuHandleInfo> _enumerated = [new GpuHandleInfo(0, 1)];
@@ -46,6 +48,15 @@ internal sealed class FakeNvApiBackend : INvApiBackend
     public int SetControlCalls { get; private set; }
 
     public bool FailGetFanControl { get; set; }
+
+    public nint? FailFanControlHandle { get; set; }
+
+    public void SetPci(int gpuIndex, PciIdentifiers pci)
+    {
+        GpuHandleInfo gpu = _enumerated.FirstOrDefault(item => item.Index == gpuIndex)
+            ?? throw new InvalidOperationException($"GPU index {gpuIndex} does not exist.");
+        Gpu(gpu.Handle).Pci = pci;
+    }
 
     public bool FailStatusAfterWrite { get; set; }
 
@@ -110,6 +121,13 @@ internal sealed class FakeNvApiBackend : INvApiBackend
         state.Arbiters?.Add(new ArbiterControlEntry((byte)coolerId, true));
     }
 
+    public void RemoveControlEntry(int gpuIndex, uint coolerId)
+    {
+        GpuHandleInfo gpu = _enumerated.FirstOrDefault(item => item.Index == gpuIndex)
+            ?? throw new InvalidOperationException($"GPU index {gpuIndex} does not exist.");
+        Gpu(gpu.Handle).Control.RemoveAll(entry => entry.CoolerId == coolerId);
+    }
+
     public void RemoveCooler(uint coolerId)
     {
         GpuState state = Primary;
@@ -132,12 +150,19 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public PciIdentifiers GetPciIds(nint gpu)
     {
-        _ = Gpu(gpu);
-        return new PciIdentifiers(0x220410DE, 0x1569F278, 0xA1, 0x2204);
+        return Gpu(gpu).Pci;
     }
+
+    public int FailTemperatureReads { get; set; }
 
     public int? GetGpuTemperatureC(nint gpu)
     {
+        if (FailTemperatureReads > 0)
+        {
+            FailTemperatureReads--;
+            throw new NvApiException("GPU temperature read failed.");
+        }
+
         return Gpu(gpu).TemperatureC;
     }
 
@@ -158,7 +183,7 @@ internal sealed class FakeNvApiBackend : INvApiBackend
 
     public IReadOnlyList<CoolerControlEntry> GetFanControl(nint gpu)
     {
-        if (FailGetFanControl)
+        if (FailGetFanControl || FailFanControlHandle == gpu)
         {
             throw new NvApiException("GetFanControl failed.");
         }

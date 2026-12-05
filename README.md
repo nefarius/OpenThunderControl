@@ -17,8 +17,10 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - `otc set <percent>` — manual duty, optional `--hold` / `--duration` with automatic restore
 - `otc auto` — restore hardware automatic fan control
 - `otc fan-stop on|off` — enable or disable zero-RPM Fan Stop
-- `otc floor` — idle PWM floor plus linear ramp, restore on Ctrl+C / console close
+- `otc floor` — idle PWM floor plus linear ramp, restore on Ctrl+C / console close. With no curve flags this is the balanced profile: 35% below 45°C, linear ramp to 100% at 80°C, 83°C emergency, 2°C hysteresis
 - `otc curve --config <file.json>` — piecewise-linear temperature-to-duty loop
+- `otc run` — run a service config in the foreground
+- `otc service install|uninstall|start|stop|status` — Windows service (delayed auto-start, LocalSystem) that applies the config and restores automatic control on stop or shutdown
 - `--json` on query/set commands via a source-generated `System.Text.Json` context
 - NativeAOT / trim analyzers on every build; optional standalone `win-x64` publish
 
@@ -27,7 +29,8 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - Windows x64 only for live GPU control. There is no Linux NVAPI equivalent.
 - NVAPI fan-cooler structs are the private/partner layout used by ThunderMaster 4.18.0.4 and driver 621.x. A future NVIDIA driver can reject an incompatible struct version.
 - Fan Stop uses `ClientFanArbiters*`. Cards that only expose `ClientFanPolicies*` report that Fan Stop is unsupported.
-- Do not run ThunderMaster (or another fan controller) at the same time as `otc`.
+- Do not run ThunderMaster (or another fan controller) at the same time as `otc`. `set`, `auto`, `fan-stop`, `floor`, `curve`, and `run` refuse to start while another `otc` writer holds the fan lock. `otc status` stays read-only.
+- The Windows service runs as LocalSystem and is the supported way to keep the curve across logoff and shutdown. A console `otc floor` / `otc run` does not receive those control events.
 - This project is not affiliated with NVIDIA, Palit, or ThunderMaster.
 
 ## Supported systems / environment
@@ -37,6 +40,7 @@ The library is split from the CLI so the same controller can be reused. Hardware
 | Live GPU control | Windows 10/11 x64, NVIDIA display driver with `nvapi64.dll` in System32 |
 | Build / unit tests | .NET 10 SDK on Linux, macOS, or Windows |
 | NativeAOT publish | Windows x64 host (`-p:PublishAot=true -r win-x64`) |
+| Windows service | Windows 10/11 x64, elevated install, LocalSystem, delayed auto-start |
 | Architecture | x64 only (`nvapi64.dll`) |
 | GPU class | Discrete NVIDIA GPUs that implement Client Fan Coolers (Turing and later in practice) |
 
@@ -54,8 +58,76 @@ otc status
 otc set 60 --duration 10
 otc auto
 otc fan-stop off
-otc floor --min 35 --ramp-start 60 --ramp-end 80
+otc floor
+otc service install
 ```
+
+`otc floor` with no curve flags uses the balanced profile. Pass `--min` and the other curve flags to keep the older 60–80°C ramp.
+
+## Windows service
+
+Install from an elevated shell by running the published NativeAOT `otc.exe`. `dotnet` and framework-dependent launches are rejected: the service image is only that executable, so the runtime files beside a normal build are not installed. This copies `otc.exe` to `%ProgramFiles%\OpenThunderControl\otc.exe`, seeds `%ProgramData%\OpenThunderControl\config.json` when that file is absent, and registers the `OpenThunderControl` service (delayed auto-start, restart after 5s / 15s / 30s). An existing registration is rejected before any file is replaced. `--config` must already exist; omitting it seeds the balanced default. The config is written only after service registration succeeds. A failed registration is removed again.
+
+```powershell
+otc service install
+otc service status
+otc service stop
+otc service uninstall
+```
+
+| Path | Role |
+| --- | --- |
+| `%ProgramFiles%\OpenThunderControl\otc.exe` | Service binary |
+| `%ProgramData%\OpenThunderControl\config.json` | Active curve. Created from the balanced default, or from `--config`, unless the file already exists. Install limits this directory to SYSTEM and Administrators |
+| `%ProgramData%\OpenThunderControl\otc.log` | Log, rotated to `otc.log.1` at 1 MiB |
+
+`--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
+
+### Curve
+
+- The seeded curve is 35% from idle through 45°C, linear to 100% at 80°C, 100% at 83°C, 2°C hysteresis, and Fan Stop off. `examples/service-config.json` is the same document.
+
+### Normal stop
+
+- `otc run` applies that file in the foreground and restores the previous policy on Ctrl+C or console close.
+- Service stop and shutdown set the selected coolers back to automatic control, including level 0, even when this run did not rewrite a duty that was already manual.
+- A clean stop reports exit code 0 and does not restart. A stop that leaves the pending marker because automatic control was not confirmed reports exit code 1, including a stop requested directly from the Service Control Manager. If deleting the restore marker fails after that confirmation, the marker stays and the service still reports exit code 0.
+
+### Interrupted commands
+
+- `otc service stop` disables the service for 30 seconds, the longest restart delay, and then restores the start type it found, so a restart queued by an earlier failure cannot undo the stop.
+- Install, stop, and uninstall take the same lock file in the install directory for the start-type update and for removing or replacing the installed files. That directory is limited to SYSTEM and Administrators, plus read and execute for Users, including when it already exists. A standard user cannot create the lock file, and the lock file itself is not readable by Users. One command cannot save another's temporary disabled state over a manual or disabled start type, and uninstall cannot delete a binary or config that a later install has already registered.
+- If stop is killed during the wait, the service stays disabled until its previous start type is set again.
+- A failed uninstall waits the same 30 seconds before restoring that start type.
+
+### Failed restoration
+
+- A failed stop reports a nonzero exit code. Restart actions are 5s, 15s, and 30s, and the failure counter resets after one day. Recovery actions apply to that failure as well as to a crash only after Windows has been restarted; until that restart, Windows queues them for a process crash only.
+- The service records each captured GPU's PCI identity, and the selected cooler, when a fan session opens. Recording the only card with that identity again, at a new index, replaces the old index. If two indexes with that identity are already recorded, capturing one card at a new index keeps both old indexes and adds the new one, so the marker can name more indexes than cards that are present. A recorded index is kept when that card disappears, and the marker stays while fewer cards with that identity are present than indexes were recorded. A captured card cannot be told apart from a different card with the same PCI identity. That includes a card that was never recorded, and a recorded card whose index was replaced because a different card with the same identity was captured alone later. Confirmation can then succeed while the earlier card is absent. A later edit to `config.json` does not move or clear that obligation. An older marker entry with no PCI identity is confirmed only when a single GPU is present at that index. That check counts every enumerated GPU. Fan control is read only for a GPU the marker names.
+- A recorded cooler that is not automatic blocks the command. `otc auto` clears that block only when it leaves those recorded coolers automatic.
+- An unreadable marker or an unreadable confirmation record stops the command before any hardware check. `otc auto` does not fix either of those.
+- After the recorded coolers are confirmed, the command stores that confirmation and removes the marker. A later stop or uninstall accepts it even when the service's last exit code is still 1. Exit code 1 with neither a marker nor a confirmation still refuses, because those coolers were never recorded.
+- A marker entry that does not name a GPU is never confirmed, and no command removes it. Stop and uninstall keep refusing while `fan-restore.pending` contains that entry. `otc service stop` reports that failure, keeps the service disabled for 30 seconds, and then restores the previous start type. A queued recovery restart can launch after that. Disable the service first and leave it disabled until the marker file is gone. `sc.exe stop` can return while the state is still `STOP_PENDING`. Query until `STATE` is `STOPPED` before `otc auto`. Until then the service can still hold the fan-writer lock, and `otc auto` fails.
+
+  ```bat
+  sc.exe config OpenThunderControl start= disabled
+  sc.exe stop OpenThunderControl
+  sc.exe query OpenThunderControl
+  ```
+
+  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
+
+  ```bat
+  otc auto
+  del /f /q "%ProgramData%\OpenThunderControl\fan-restore.pending"
+  sc.exe config OpenThunderControl start= delayed-auto
+  ```
+
+  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1 and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
+- If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
+- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
+
+`otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 
 `--hold` and `--duration` restore is **best-effort**, not guaranteed. On timeout, Ctrl+C, or console close, `otc` tries to write the captured policy back and falls back to hardware `auto` if that snapshot write fails. Incomplete restore is reported on stderr and exits `1`.
 
@@ -87,8 +159,14 @@ otc status [--gpu <idx>] [--json] [--no-color]
 otc set <percent> [--gpu <idx>] [--fan <id|all>] [--hold] [--duration <sec>] [--force] [--json]
 otc auto [--gpu <idx>] [--fan <id|all>] [--json]
 otc fan-stop <on|off> [--gpu <idx>] [--fan <id|all>] [--json]
-otc floor --min <pct> [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
+otc floor [--min <pct>] [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
 otc curve --config <path.json> [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
+otc run [--config <path.json>]
+otc service install [--config <path.json>] [--no-start] [--reset-config]
+otc service uninstall [--purge]
+otc service start
+otc service stop
+otc service status [--json]
 ```
 
 Exit codes: `0` success, `64` usage error, `1` runtime/NVAPI error.
@@ -104,6 +182,8 @@ Prerequisites for managed build and unit tests:
 dotnet test tests/OpenThunderControl.Tests/OpenThunderControl.Tests.csproj -c Release
 dotnet build OpenThunderControl.slnx -c Release
 ```
+
+GitHub Actions runs the Release tests and the NativeAOT `win-x64` publish on the `windows-2025` runner. The published `otc.exe` is uploaded as the `otc-win-x64` artifact.
 
 ### NativeAOT publish prerequisites (Windows)
 
@@ -133,4 +213,4 @@ NVIDIA, GeForce, RTX, and NVAPI are trademarks of NVIDIA Corporation. Palit and 
 - [LibreHardwareMonitor NvApi.cs](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/LibreHardwareMonitorLib/Interop/NvApi.cs) — Client Fan Coolers field layout
 - [NvAPIWrapper PrivateFanCoolersInfoV1](https://github.com/falahati/NvAPIWrapper) — Client Fan Coolers info entries
 - NVIDIA NVAPI / `nvapi64.dll` — runtime dispatch only; no NVIDIA SDK redistributable is included
-- CsWin32 (`Microsoft.Windows.CsWin32`) — generated `LoadLibraryEx`, `GetProcAddress`, `FreeLibrary`, `SetConsoleCtrlHandler`
+- CsWin32 (`Microsoft.Windows.CsWin32`) — generated `LoadLibraryEx`, `GetProcAddress`, `FreeLibrary`, `SetConsoleCtrlHandler`, and Service Control Manager calls

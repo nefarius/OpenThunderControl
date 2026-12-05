@@ -1,6 +1,6 @@
 namespace OpenThunderControl.Services;
 
-public sealed class NvApiException : InvalidOperationException
+public class NvApiException : InvalidOperationException
 {
     public NvApiException(string message)
         : base(message)

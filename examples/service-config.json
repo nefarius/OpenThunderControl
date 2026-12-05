@@ -1,0 +1,13 @@
+{
+  "intervalSeconds": 2,
+  "fanStop": false,
+  "startupRetrySeconds": 60,
+  "curve": {
+    "minDuty": 35,
+    "maxDuty": 100,
+    "rampStartC": 45,
+    "rampEndC": 80,
+    "hysteresisC": 2,
+    "emergencyC": 83
+  }
+}
