@@ -57,7 +57,7 @@ public static partial class WindowsServiceManager
         if (ExistingConfigIsUntrusted() && !resetConfig)
         {
             throw new NvApiException(
-                "The OpenThunderControl config is writable by a non-administrator. Run 'otc service install --reset-config' or restrict the ProgramData directory to SYSTEM and Administrators.");
+                "The OpenThunderControl config is not limited to SYSTEM and Administrators. Run 'otc service install --reset-config' or give SYSTEM and Administrators ownership and the only write access.");
         }
 
         EnsureNotInstalled();
@@ -89,38 +89,41 @@ public static partial class WindowsServiceManager
     public static void Uninstall(bool purge)
     {
         RequireElevated();
-        unsafe
+        WithServiceControl(() =>
         {
-            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
-            using CloseServiceHandleSafeHandle service = Open(manager, ServiceAllAccess, missingOk: true);
-            if (!service.IsInvalid)
+            unsafe
             {
-                SERVICE_START_TYPE previous = ReadStartType(service);
-                SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
-                bool removed = false;
-                try
+                using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
+                using CloseServiceHandleSafeHandle service = Open(manager, ServiceAllAccess, missingOk: true);
+                if (!service.IsInvalid)
                 {
-                    StopAndWait(service);
-                    if (!PInvoke.DeleteService(service))
+                    SERVICE_START_TYPE previous = ReadStartType(service);
+                    SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
+                    bool removed = false;
+                    try
                     {
-                        int error = Marshal.GetLastPInvokeError();
-                        if (error != 1072)
+                        StopAndWait(service);
+                        if (!PInvoke.DeleteService(service))
                         {
-                            throw new Win32Exception(error);
+                            int error = Marshal.GetLastPInvokeError();
+                            if (error != 1072)
+                            {
+                                throw new Win32Exception(error);
+                            }
                         }
-                    }
 
-                    removed = true;
-                }
-                finally
-                {
-                    if (!removed)
+                        removed = true;
+                    }
+                    finally
                     {
-                        RestoreStartType(service, previous);
+                        if (!removed)
+                        {
+                            RestoreStartType(service, previous);
+                        }
                     }
                 }
             }
-        }
+        });
 
         RemoveInstalledBinary();
         if (purge && Directory.Exists(OtcPaths.DataDirectory))
@@ -143,24 +146,27 @@ public static partial class WindowsServiceManager
     public static void Stop()
     {
         RequireElevated();
-        unsafe
+        WithServiceControl(() =>
         {
-            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
-            using CloseServiceHandleSafeHandle service = Open(
-                manager,
-                ServiceStop | ServiceQueryStatus | ServiceQueryConfig | ServiceChangeConfig,
-                missingOk: false);
-            SERVICE_START_TYPE previous = ReadStartType(service);
-            SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
-            try
+            unsafe
             {
-                StopAndWait(service);
+                using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+                using CloseServiceHandleSafeHandle service = Open(
+                    manager,
+                    ServiceStop | ServiceQueryStatus | ServiceQueryConfig | ServiceChangeConfig,
+                    missingOk: false);
+                SERVICE_START_TYPE previous = ReadStartType(service);
+                SetStartType(service, SERVICE_START_TYPE.SERVICE_DISABLED);
+                try
+                {
+                    StopAndWait(service);
+                }
+                finally
+                {
+                    RestoreStartType(service, previous);
+                }
             }
-            finally
-            {
-                RestoreStartType(service, previous);
-            }
-        }
+        });
     }
 
     public static ServiceStatusReport Status()
@@ -286,6 +292,76 @@ public static partial class WindowsServiceManager
         }
     }
 
+    [LibraryImport("ADVAPI32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+
+    [LibraryImport("ADVAPI32.dll", EntryPoint = "LookupPrivilegeValueW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int LookupPrivilegeValue(string? systemName, string name, out long luid);
+
+    [LibraryImport("ADVAPI32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int AdjustTokenPrivileges(
+        nint tokenHandle,
+        int disableAllPrivileges,
+        ref TokenPrivileges newState,
+        uint bufferLength,
+        nint previousState,
+        nint returnLength);
+
+    [LibraryImport("KERNEL32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetCurrentProcess();
+
+    [LibraryImport("KERNEL32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int CloseHandle(nint handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint Attributes;
+    }
+
+    private static void EnableOwnershipPrivileges()
+    {
+        const uint TokenAdjustPrivileges = 0x20;
+        const uint TokenQuery = 0x8;
+        const uint PrivilegeEnabled = 0x2;
+        if (OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out nint token) == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string name in new[] { "SeTakeOwnershipPrivilege", "SeRestorePrivilege" })
+            {
+                if (LookupPrivilegeValue(null, name, out long luid) == 0)
+                {
+                    continue;
+                }
+
+                TokenPrivileges privileges = new()
+                {
+                    PrivilegeCount = 1,
+                    LuidLow = unchecked((uint)luid),
+                    LuidHigh = (int)(luid >> 32),
+                    Attributes = PrivilegeEnabled
+                };
+                _ = AdjustTokenPrivileges(token, 0, ref privileges, 0, 0, 0);
+            }
+        }
+        finally
+        {
+            _ = CloseHandle(token);
+        }
+    }
+
     [LibraryImport("ADVAPI32.dll", EntryPoint = "ChangeServiceConfigW", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int ChangeServiceConfigW(
@@ -341,12 +417,14 @@ public static partial class WindowsServiceManager
             string state = StateName(process);
             if (state == "stopped")
             {
-                if (process.dwWin32ExitCode == 1)
+                if (FanRestorePending.NeedsConfirmation(process.dwWin32ExitCode, FanRestorePending.IsSet())
+                    && !AutomaticControlIsConfirmed())
                 {
                     throw new NvApiException(
-                        "The OpenThunderControl service stopped before automatic fan control was confirmed.");
+                        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
                 }
 
+                FanRestorePending.Clear();
                 return;
             }
 
@@ -445,6 +523,103 @@ public static partial class WindowsServiceManager
         SetStartType(service, startType);
     }
 
+    private static void WithServiceControl(Action action)
+    {
+        using Mutex control = OpenServiceControlMutex();
+        bool held = false;
+        try
+        {
+            try
+            {
+                held = control.WaitOne(TimeSpan.FromSeconds(90));
+            }
+            catch (AbandonedMutexException)
+            {
+                held = true;
+            }
+
+            if (!held)
+            {
+                throw new NvApiException(
+                    "Another OpenThunderControl service stop or uninstall is still updating the service start type.");
+            }
+
+            action();
+        }
+        finally
+        {
+            if (held)
+            {
+                control.ReleaseMutex();
+            }
+        }
+    }
+
+    private static Mutex OpenServiceControlMutex()
+    {
+        MutexSecurity security = new();
+        foreach (WellKnownSidType principal in new[]
+                 {
+                     WellKnownSidType.BuiltinAdministratorsSid,
+                     WellKnownSidType.LocalSystemSid
+                 })
+        {
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(principal, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        return MutexAcl.Create(false, @"Global\OpenThunderControl.ServiceControl", out _, security);
+    }
+
+    private static bool AutomaticControlIsConfirmed()
+    {
+        using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
+        if (gate is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            int? gpuIndex = null;
+            uint? coolerId = null;
+            if (File.Exists(OtcPaths.ConfigPath))
+            {
+                ServiceConfig config = ServiceConfig.Load(OtcPaths.ConfigPath);
+                gpuIndex = config.GpuIndex;
+                coolerId = config.CoolerId;
+            }
+
+            using NvFanController controller = new();
+            StatusReport report = controller.Status(gpuIndex);
+            bool any = false;
+            foreach (GpuSummary gpu in report.Gpus)
+            {
+                foreach (FanChannelState fan in gpu.Fans)
+                {
+                    if (coolerId is uint selected && fan.CoolerId != selected)
+                    {
+                        continue;
+                    }
+
+                    any = true;
+                    if (fan.Mode != FanControlMode.Auto)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return any;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static unsafe CloseServiceHandleSafeHandle Open(CloseServiceHandleSafeHandle manager, uint access, bool missingOk)
     {
         CloseServiceHandleSafeHandle service = PInvoke.OpenService(manager, ServiceName, access);
@@ -511,6 +686,11 @@ public static partial class WindowsServiceManager
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
         GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
+        if (File.Exists(OtcPaths.ConfigPath))
+        {
+            GrantAdministratorsAndSystem(OtcPaths.ConfigPath, directory: false);
+        }
+
         if (!File.Exists(OtcPaths.ConfigPath) || resetConfig)
         {
             if (!string.IsNullOrWhiteSpace(seedConfigPath))
@@ -543,7 +723,7 @@ public static partial class WindowsServiceManager
             || (Directory.Exists(OtcPaths.DataDirectory) && AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true))))
         {
             throw new NvApiException(
-                "The OpenThunderControl config is writable by a non-administrator. The service will not apply it.");
+                "The OpenThunderControl config is not limited to SYSTEM and Administrators. The service will not apply it.");
         }
     }
 
@@ -559,9 +739,12 @@ public static partial class WindowsServiceManager
         FileSystemSecurity security = directory
             ? new DirectoryInfo(path).GetAccessControl()
             : new FileInfo(path).GetAccessControl();
+        if (HasUntrustedOwner(security))
+        {
+            return true;
+        }
+
         const FileSystemRights dangerous = FileSystemRights.Write
-            | FileSystemRights.Modify
-            | FileSystemRights.FullControl
             | FileSystemRights.Delete
             | FileSystemRights.ChangePermissions
             | FileSystemRights.TakeOwnership
@@ -573,10 +756,7 @@ public static partial class WindowsServiceManager
                 continue;
             }
 
-            if (rule.IdentityReference is SecurityIdentifier sid
-                && (sid.IsWellKnown(WellKnownSidType.WorldSid)
-                    || sid.IsWellKnown(WellKnownSidType.BuiltinUsersSid)
-                    || sid.IsWellKnown(WellKnownSidType.AuthenticatedUserSid)))
+            if (rule.IdentityReference is not SecurityIdentifier sid || !IsServicePrincipal(sid))
             {
                 return true;
             }
@@ -585,13 +765,36 @@ public static partial class WindowsServiceManager
         return false;
     }
 
+    private static bool HasUntrustedOwner(FileSystemSecurity security)
+    {
+        IdentityReference? owner;
+        try
+        {
+            owner = security.GetOwner(typeof(SecurityIdentifier));
+        }
+        catch (IdentityNotMappedException)
+        {
+            return true;
+        }
+
+        return owner is not SecurityIdentifier sid || !IsServicePrincipal(sid);
+    }
+
+    private static bool IsServicePrincipal(SecurityIdentifier sid)
+    {
+        return sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+            || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+    }
+
     private static void GrantAdministratorsAndSystem(string path, bool directory)
     {
+        EnableOwnershipPrivileges();
         InheritanceFlags inherit = directory
             ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
             : InheritanceFlags.None;
         FileSystemSecurity security = directory ? new DirectorySecurity() : new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
         foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
         {
             security.AddAccessRule(new FileSystemAccessRule(
@@ -786,7 +989,22 @@ public static class WindowsServiceHost
                         continue;
                     }
 
-                    runner.Run(config, s_cancel.Token, restoreAutomatic: true);
+                    FanRestorePending.Mark();
+                    try
+                    {
+                        runner.Run(config, s_cancel.Token, restoreAutomatic: true);
+                    }
+                    catch (FanRestoreException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        FanRestorePending.Clear();
+                        throw;
+                    }
+
+                    FanRestorePending.Clear();
                     break;
                 }
             }

@@ -87,10 +87,11 @@ public sealed class FanWriterLock : IDisposable
     [SupportedOSPlatform("windows")]
     private static Mutex OpenGlobalMutex()
     {
+        const MutexRights sharedRights = MutexRights.Synchronize | MutexRights.Modify;
         MutexSecurity security = new();
         security.AddAccessRule(new MutexAccessRule(
             new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-            MutexRights.Synchronize | MutexRights.Modify,
+            sharedRights,
             AccessControlType.Allow));
         try
         {
@@ -98,9 +99,30 @@ public sealed class FanWriterLock : IDisposable
         }
         catch (UnauthorizedAccessException ex)
         {
-            throw new NvApiException(
-                "Cannot open the machine-wide OpenThunderControl fan writer lock.",
-                ex);
+            try
+            {
+                // Create requests full control. An existing mutex only grants the shared rights.
+                return MutexAcl.OpenExisting(GlobalName, sharedRights);
+            }
+            catch (WaitHandleCannotBeOpenedException)
+            {
+                try
+                {
+                    return MutexAcl.Create(false, GlobalName, out _, security);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    throw new NvApiException(
+                        "Cannot open the machine-wide OpenThunderControl fan writer lock.",
+                        ex);
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new NvApiException(
+                    "Cannot open the machine-wide OpenThunderControl fan writer lock.",
+                    ex);
+            }
         }
     }
 }
