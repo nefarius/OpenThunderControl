@@ -536,7 +536,11 @@ public static partial class WindowsServiceManager
         using FileStream control = ServiceControlLock.Acquire(
             lockPath,
             TimeSpan.FromSeconds(90),
-            () => CreateSecureLockFile(lockPath));
+            () =>
+            {
+                PrepareInstallDirectory();
+                CreateSecureLockFile(lockPath);
+            });
         try
         {
             action();
@@ -699,7 +703,7 @@ public static partial class WindowsServiceManager
         try
         {
             using NvFanController controller = new();
-            return FanRestorePending.AllCapturedFansAreAutomatic(targets, controller.Status(null).Gpus);
+            return FanRestorePending.AllCapturedFansAreAutomatic(targets, controller.ReadConfirmationInventory(targets));
         }
         catch (Exception)
         {

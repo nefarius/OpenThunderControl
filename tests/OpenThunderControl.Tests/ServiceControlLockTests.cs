@@ -37,6 +37,20 @@ public sealed class ServiceControlLockTests
         Assert.True(File.Exists(path));
     }
 
+    [Fact]
+    public void AMissingParentDirectoryIsRecreatedBeforeTheLockIsOpened()
+    {
+        using TempDir dir = new();
+        string parent = Path.Combine(dir.Path, "removed");
+        string path = ServiceControlLock.PathFor(parent);
+        using FileStream stream = ServiceControlLock.Acquire(path, TimeSpan.FromSeconds(2), () =>
+        {
+            Directory.CreateDirectory(parent);
+            File.WriteAllBytes(path, []);
+        });
+        Assert.True(File.Exists(path));
+    }
+
     private sealed class TempDir : IDisposable
     {
         public TempDir()

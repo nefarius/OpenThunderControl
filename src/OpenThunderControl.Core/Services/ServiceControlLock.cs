@@ -24,7 +24,7 @@ internal static class ServiceControlLock
                     bufferSize: 1,
                     FileOptions.DeleteOnClose);
             }
-            catch (FileNotFoundException) when (prepare is not null)
+            catch (Exception ex) when (prepare is not null && ex is FileNotFoundException or DirectoryNotFoundException)
             {
                 if (DateTimeOffset.UtcNow >= deadline)
                 {

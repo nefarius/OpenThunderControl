@@ -140,6 +140,39 @@ public sealed class FanRestorePendingTests
         Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([legacy], [Gpu(0, PciB, FanControlMode.Auto), Gpu(1, PciA, FanControlMode.Manual)]));
         Assert.True(FanRestorePending.AllCapturedFansAreAutomatic([legacy], [Gpu(0, PciA, FanControlMode.Auto)]));
         Assert.False(FanRestorePending.AllCapturedFansAreAutomatic([new PendingTarget(1, null)], [Gpu(0, PciA, FanControlMode.Auto)]));
+
+        PendingTarget coolerOne = new(0, 1, PciA);
+        PendingTarget coolerTwo = new(0, 2, PciA);
+        GpuSummary bothCoolers = new()
+        {
+            Index = 0,
+            Name = "GPU 0",
+            Pci = PciA,
+            Fans =
+            [
+                new FanChannelState { CoolerId = 1, Mode = FanControlMode.Auto },
+                new FanChannelState { CoolerId = 2, Mode = FanControlMode.Auto }
+            ]
+        };
+        Assert.True(FanRestorePending.AllCapturedFansAreAutomatic([coolerOne, coolerTwo], [bothCoolers]));
+    }
+
+    [Fact]
+    public void RecapturingOneCardReplacesItsIndexAndKeepsASecondCard()
+    {
+        using TempDir dir = new();
+        string marker = Path.Combine(dir.Path, "fan-restore.pending");
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(0, PciA)], null);
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(1, PciA)], null);
+        MarkerRead moved = FanRestorePending.Read(marker);
+        Assert.Equal(new PendingTarget(1, null, PciA), Assert.Single(moved.Targets));
+
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(0, PciA), new CapturedGpu(1, PciA)], null);
+        FanRestorePending.MarkCaptured(marker, [new CapturedGpu(0, PciA)], null);
+        MarkerRead kept = FanRestorePending.Read(marker);
+        Assert.Equal(2, kept.Targets.Count);
+        Assert.Contains(new PendingTarget(0, null, PciA), kept.Targets);
+        Assert.Contains(new PendingTarget(1, null, PciA), kept.Targets);
     }
 
     [Fact]

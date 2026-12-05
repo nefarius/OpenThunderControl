@@ -30,6 +30,33 @@ public sealed class FanControllerTests
     }
 
     [Fact]
+    public void ConfirmationInventorySkipsAnUnrelatedGpuWhoseFanReadFails()
+    {
+        FakeNvApiBackend backend = new();
+        backend.AddGpu(1);
+        PciIdentifiers first = new(0x220410DE, 0x11111111, 0xA1, 0x2204);
+        PciIdentifiers second = new(0x220410DE, 0x22222222, 0xA1, 0x2204);
+        backend.SetPci(0, first);
+        backend.SetPci(1, second);
+        backend.FailFanControlHandle = 2;
+        using NvFanController controller = new(backend);
+        GpuSummary gpu = Assert.Single(controller.ReadConfirmationInventory([new PendingTarget(0, null, first)]));
+        Assert.Equal(0, gpu.Index);
+        Assert.Equal(first, gpu.Pci);
+    }
+
+    [Fact]
+    public void FanStopThroughASessionRequiresCapturedArbiters()
+    {
+        FakeNvApiBackend backend = new();
+        using NvFanController controller = new(backend);
+        using FanControlSession session = controller.BeginSession();
+        NvApiException ex = Assert.Throws<NvApiException>(() => controller.SetFanStop(false, session: session));
+        Assert.Contains("did not capture", ex.Message, StringComparison.Ordinal);
+        Assert.All(backend.Arbiters!, entry => Assert.True(entry.FanStopEnabled));
+    }
+
+    [Fact]
     public void SetDutyClampsAgainstReportedRange()
     {
         using NvFanController controller = new(new FakeNvApiBackend());

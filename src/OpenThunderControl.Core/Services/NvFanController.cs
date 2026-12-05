@@ -65,6 +65,68 @@ public sealed class NvFanController : IDisposable
         return new StatusReport { Gpus = gpus };
     }
 
+    internal IReadOnlyList<GpuSummary> ReadConfirmationInventory(IReadOnlyList<PendingTarget> targets)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        HashSet<PciIdentifiers> neededPci = [];
+        HashSet<int> neededIndexes = [];
+        foreach (PendingTarget target in targets)
+        {
+            if (target.Pci is PciIdentifiers pci)
+            {
+                neededPci.Add(pci);
+            }
+            else if (target.GpuIndex is int index)
+            {
+                neededIndexes.Add(index);
+            }
+        }
+
+        List<GpuSummary> selected = [];
+        foreach (GpuHandleInfo gpu in _backend.EnumerateGpus())
+        {
+            PciIdentifiers pci = _backend.GetPciIds(gpu.Handle);
+            if (!neededPci.Contains(pci) && !neededIndexes.Contains(gpu.Index))
+            {
+                continue;
+            }
+
+            selected.Add(new GpuSummary
+            {
+                Index = gpu.Index,
+                Name = _backend.GetFullName(gpu.Handle),
+                Pci = pci,
+                Fans = ReadFans(gpu.Handle)
+            });
+        }
+
+        return selected;
+    }
+
+    private List<FanChannelState> ReadFans(nint gpu)
+    {
+        IReadOnlyList<CoolerStatusEntry> status = _backend.GetFanStatus(gpu);
+        IReadOnlyList<CoolerControlEntry> control = _backend.GetFanControl(gpu);
+        Dictionary<uint, CoolerControlEntry> controlById = control.ToDictionary(entry => entry.CoolerId);
+        List<FanChannelState> fans = [];
+        foreach (CoolerStatusEntry entry in status)
+        {
+            controlById.TryGetValue(entry.CoolerId, out CoolerControlEntry? controlEntry);
+            fans.Add(new FanChannelState
+            {
+                CoolerId = entry.CoolerId,
+                Mode = controlEntry?.Mode ?? FanControlMode.Auto,
+                Rpm = entry.Rpm,
+                DutyPercent = entry.CurrentLevel,
+                TargetPercent = controlEntry?.Level ?? entry.CurrentLevel,
+                MinPercent = entry.MinLevel,
+                MaxPercent = entry.MaxLevel
+            });
+        }
+
+        return fans;
+    }
+
     public StatusReport SetDuty(
         uint percent,
         int? gpuIndex = null,
@@ -134,6 +196,9 @@ public sealed class NvFanController : IDisposable
         return StatusAfterWrite(gpuIndex);
     }
 
+    /// <summary>
+    /// Sets Fan Stop. A session argument is accepted only when that session captured the previous Fan Stop state.
+    /// </summary>
     public StatusReport SetFanStop(
         bool enabled,
         int? gpuIndex = null,
@@ -174,6 +239,7 @@ public sealed class NvFanController : IDisposable
 
         if (session is not null)
         {
+            session.RequireCapturedArbiters(gpus);
             session.ExecuteWrite(
                 this,
                 live,
@@ -690,6 +756,19 @@ public sealed class FanControlSession : IDisposable
         }
 
         return bound;
+    }
+
+    internal void RequireCapturedArbiters(IReadOnlyList<GpuHandleInfo> gpus)
+    {
+        foreach (GpuHandleInfo gpu in gpus)
+        {
+            FanSnapshot? snapshot = _snapshots.FirstOrDefault(item => item.GpuIndex == gpu.Index);
+            if (snapshot is null || !snapshot.RestoreArbiters)
+            {
+                throw new NvApiException(
+                    $"GPU {gpu.Index} Fan Stop cannot be changed through a session that did not capture the previous Fan Stop state.");
+            }
+        }
     }
 
     public RestoreResult Restore(bool forceAutomatic = false)

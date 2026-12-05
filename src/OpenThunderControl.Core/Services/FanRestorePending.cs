@@ -151,13 +151,62 @@ internal static class FanRestorePending
             throw new IOException("The fan session did not capture a GPU, so the restore marker was not written.");
         }
 
-        PendingTarget[] added = new PendingTarget[gpus.Count];
-        for (int i = 0; i < gpus.Count; i++)
+        MarkerRead current = Read(markerPath);
+        if (current.Status == MarkerStatus.Unknown)
         {
-            added[i] = new PendingTarget(gpus[i].Index, coolerId, gpus[i].Pci);
+            throw new IOException("The pending fan restore marker could not be read.");
         }
 
-        Publish(markerPath, added);
+        List<PendingTarget> targets = [.. current.Targets];
+        Dictionary<PciIdentifiers, HashSet<int>> capturedIndexes = [];
+        foreach (CapturedGpu gpu in gpus)
+        {
+            if (!capturedIndexes.TryGetValue(gpu.Pci, out HashSet<int>? indexes))
+            {
+                indexes = [];
+                capturedIndexes[gpu.Pci] = indexes;
+            }
+
+            indexes.Add(gpu.Index);
+        }
+
+        foreach (CapturedGpu gpu in gpus)
+        {
+            HashSet<int> existingIndexes = [];
+            foreach (PendingTarget target in targets)
+            {
+                if (target.Pci == gpu.Pci && target.GpuIndex is int index)
+                {
+                    existingIndexes.Add(index);
+                }
+            }
+
+            PendingTarget added = new(gpu.Index, coolerId, gpu.Pci);
+            if (existingIndexes.Count <= 1 && capturedIndexes[gpu.Pci].Count == 1)
+            {
+                bool moved = false;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    PendingTarget target = targets[i];
+                    if (target.Pci == gpu.Pci && target.GpuIndex is not null)
+                    {
+                        targets[i] = target with { GpuIndex = gpu.Index };
+                        moved = true;
+                    }
+                }
+
+                if (!moved || !targets.Contains(added))
+                {
+                    targets.Add(added);
+                }
+            }
+            else if (!targets.Contains(added))
+            {
+                targets.Add(added);
+            }
+        }
+
+        WriteMarker(markerPath, targets);
     }
 
     internal static bool AllCapturedFansAreAutomatic(IReadOnlyList<PendingTarget> targets, IReadOnlyList<GpuSummary> gpus)
@@ -189,7 +238,6 @@ internal static class FanRestorePending
             }
         }
 
-        Dictionary<PciIdentifiers, int> expected = [];
         Dictionary<PciIdentifiers, List<PendingTarget>> grouped = [];
         foreach (PendingTarget target in targets)
         {
@@ -198,7 +246,6 @@ internal static class FanRestorePending
                 continue;
             }
 
-            expected[pci] = expected.TryGetValue(pci, out int count) ? count + 1 : 1;
             if (!grouped.TryGetValue(pci, out List<PendingTarget>? group))
             {
                 group = [];
@@ -208,7 +255,7 @@ internal static class FanRestorePending
             group.Add(target);
         }
 
-        foreach ((PciIdentifiers pci, int count) in expected)
+        foreach ((PciIdentifiers pci, List<PendingTarget> group) in grouped)
         {
             List<GpuSummary> live = [];
             foreach (GpuSummary gpu in gpus)
@@ -219,7 +266,16 @@ internal static class FanRestorePending
                 }
             }
 
-            if (live.Count != count)
+            HashSet<int> indexes = [];
+            foreach (PendingTarget target in group)
+            {
+                if (target.GpuIndex is int index)
+                {
+                    indexes.Add(index);
+                }
+            }
+
+            if (live.Count != indexes.Count)
             {
                 return false;
             }
@@ -288,6 +344,11 @@ internal static class FanRestorePending
             }
         }
 
+        WriteMarker(markerPath, targets);
+    }
+
+    private static void WriteMarker(string markerPath, IReadOnlyList<PendingTarget> targets)
+    {
         string? directory = Path.GetDirectoryName(markerPath);
         if (!string.IsNullOrEmpty(directory))
         {
