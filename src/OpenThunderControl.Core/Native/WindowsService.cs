@@ -46,7 +46,7 @@ public static partial class WindowsServiceManager
         public int fFailureActionsOnNonCrashFailures;
     }
 
-    public static void Install(string? seedConfigPath, bool start, bool resetConfig)
+    public static void Install(string? seedConfigPath, bool start, bool resetConfig, bool allowThunderMaster = false)
     {
         RequireElevated();
         if (!string.IsNullOrWhiteSpace(seedConfigPath) && !File.Exists(seedConfigPath))
@@ -58,6 +58,13 @@ public static partial class WindowsServiceManager
         {
             throw new NvApiException(
                 "The OpenThunderControl config is not limited to SYSTEM and Administrators. Run 'otc service install --reset-config' or give SYSTEM and Administrators ownership and the only write access.");
+        }
+
+        if (start)
+        {
+            ThunderMasterDetector.EnsureNotRunning(
+                InstallAllowsThunderMaster(seedConfigPath, resetConfig, allowThunderMaster),
+                forService: true);
         }
 
         WithServiceControl(() =>
@@ -73,7 +80,7 @@ public static partial class WindowsServiceManager
                 try
                 {
                     Configure(service);
-                    SeedConfig(seedConfigPath, resetConfig);
+                    SeedConfig(seedConfigPath, resetConfig, allowThunderMaster);
                 }
                 catch
                 {
@@ -83,7 +90,7 @@ public static partial class WindowsServiceManager
 
                 if (start)
                 {
-                    Start(service);
+                    Start(service, allowThunderMaster);
                 }
             }
         });
@@ -139,14 +146,17 @@ public static partial class WindowsServiceManager
         });
     }
 
-    public static void Start()
+    public static void Start(bool allowThunderMaster = false)
     {
         RequireElevated();
+        bool allowed = allowThunderMaster
+            || (File.Exists(OtcPaths.ConfigPath) && ServiceConfig.Load(OtcPaths.ConfigPath).AllowThunderMaster);
+        ThunderMasterDetector.EnsureNotRunning(allowed, forService: true);
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
             using CloseServiceHandleSafeHandle service = Open(manager, ServiceStart, missingOk: false);
-            Start(service);
+            Start(service, allowThunderMaster);
         }
     }
 
@@ -285,9 +295,12 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static unsafe void Start(CloseServiceHandleSafeHandle service)
+    private static unsafe void Start(CloseServiceHandleSafeHandle service, bool allowThunderMaster)
     {
-        if (!PInvoke.StartService(service, ReadOnlySpan<string>.Empty))
+        ReadOnlySpan<string> arguments = allowThunderMaster
+            ? [ServiceName, ThunderMasterDetector.AllowOption]
+            : ReadOnlySpan<string>.Empty;
+        if (!PInvoke.StartService(service, arguments))
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == 1056)
@@ -784,7 +797,27 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static string SeedConfig(string? seedConfigPath, bool resetConfig)
+    private static bool InstallAllowsThunderMaster(string? seedConfigPath, bool resetConfig, bool allowThunderMaster)
+    {
+        if (allowThunderMaster)
+        {
+            return true;
+        }
+
+        if (File.Exists(OtcPaths.ConfigPath) && !resetConfig)
+        {
+            return ServiceConfig.Load(OtcPaths.ConfigPath).AllowThunderMaster;
+        }
+
+        if (!string.IsNullOrWhiteSpace(seedConfigPath))
+        {
+            return ServiceConfig.Load(seedConfigPath).AllowThunderMaster;
+        }
+
+        return false;
+    }
+
+    private static string SeedConfig(string? seedConfigPath, bool resetConfig, bool allowThunderMaster)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
         GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
@@ -795,6 +828,7 @@ public static partial class WindowsServiceManager
 
         if (!File.Exists(OtcPaths.ConfigPath) || resetConfig)
         {
+            ServiceConfig loaded;
             if (!string.IsNullOrWhiteSpace(seedConfigPath))
             {
                 if (!File.Exists(seedConfigPath))
@@ -802,13 +836,19 @@ public static partial class WindowsServiceManager
                     throw new FileNotFoundException($"Service config '{seedConfigPath}' was not found.", seedConfigPath);
                 }
 
-                ServiceConfig loaded = ServiceConfig.Load(seedConfigPath);
-                ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
+                loaded = ServiceConfig.Load(seedConfigPath);
             }
             else
             {
-                ServiceConfig.Save(OtcPaths.ConfigPath, ServiceConfig.Default());
+                loaded = ServiceConfig.Default();
             }
+
+            if (allowThunderMaster)
+            {
+                loaded = loaded with { AllowThunderMaster = true };
+            }
+
+            ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
         }
 
         if (File.Exists(OtcPaths.ConfigPath))
@@ -1026,12 +1066,13 @@ public static class WindowsServiceHost
 
     private static readonly object StatusLock = new();
     private static string? s_configPath;
+    private static bool s_allowThunderMaster;
     private static CancellationTokenSource? s_cancel;
     private static SERVICE_STATUS_HANDLE s_statusHandle;
     private static uint s_state = Stopped;
     private static uint s_checkpoint;
 
-    public static void Run(string? configPath)
+    public static void Run(string? configPath, bool allowThunderMaster = false)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -1039,6 +1080,7 @@ public static class WindowsServiceHost
         }
 
         s_configPath = string.IsNullOrWhiteSpace(configPath) ? OtcPaths.ConfigPath : configPath;
+        s_allowThunderMaster = allowThunderMaster;
         unsafe
         {
             fixed (char* name = WindowsServiceManager.ServiceName)
@@ -1060,8 +1102,7 @@ public static class WindowsServiceHost
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe void ServiceMain(uint argc, PWSTR* argv)
     {
-        _ = argc;
-        _ = argv;
+        bool allowFromStart = s_allowThunderMaster || AllowsThunderMasterArgument(argc, argv);
         s_statusHandle = PInvoke.RegisterServiceCtrlHandlerEx(WindowsServiceManager.ServiceName, &HandlerEx, null);
         if (s_statusHandle == default)
         {
@@ -1082,6 +1123,9 @@ public static class WindowsServiceHost
                     configPath,
                     () => WindowsServiceManager.RequireTrustedConfig(configPath));
                 RollingFileLogger logger = new(OtcPaths.LogPath);
+                ThunderMasterDetector.EnsureNotRunning(
+                    allowFromStart || config.AllowThunderMaster,
+                    forService: true);
                 FanControlRunner runner = new(
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
@@ -1149,6 +1193,25 @@ public static class WindowsServiceHost
         s_cancel.Dispose();
         s_cancel = null;
         SetState(Stopped, 0, 0, FanRestorePending.StopExitCode(exitCode, markerConfirmed));
+    }
+
+    private static unsafe bool AllowsThunderMasterArgument(uint argc, PWSTR* argv)
+    {
+        if (argv is null)
+        {
+            return false;
+        }
+
+        for (uint i = 0; i < argc; i++)
+        {
+            string? argument = argv[i].ToString();
+            if (string.Equals(argument, ThunderMasterDetector.AllowOption, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]

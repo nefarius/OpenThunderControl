@@ -37,16 +37,12 @@ internal static class Program
                     WriteReport(controller.Status(options.GpuIndex), options);
                     return ExitOk;
                 }),
-                "set" => RunWriter(args[1..], () => RunSet(args[1..])),
-                "auto" => RunWriter(args[1..], () => RunHardware(args[1..], (controller, options) =>
-                {
-                    WriteReport(controller.SetAuto(options.GpuIndex, options.CoolerId), options);
-                    return ExitOk;
-                })),
-                "fan-stop" => RunWriter(args[1..], () => RunFanStop(args[1..])),
-                "floor" => RunWriter(args[1..], () => RunFloor(args[1..])),
-                "curve" => RunWriter(args[1..], () => RunCurve(args[1..])),
-                "run" => RunWriter(args[1..], () => CliService.RunForeground(args[1..])),
+                "set" => RunSet(args[1..]),
+                "auto" => RunAuto(args[1..]),
+                "fan-stop" => RunFanStop(args[1..]),
+                "floor" => RunFloor(args[1..]),
+                "curve" => RunCurve(args[1..]),
+                "run" => CliService.RunForeground(args[1..]),
                 "service" => CliService.Dispatch(args[1..]),
                 _ => Unknown(args[0])
             };
@@ -62,7 +58,7 @@ internal static class Program
     {
         if (args.Length == 0 || args[0].StartsWith('-'))
         {
-            Console.Error.WriteLine("Usage: otc set <percent> [--gpu n] [--fan id|all] [--hold] [--duration sec] [--force] [--json]");
+            Console.Error.WriteLine($"Usage: otc set <percent> [--gpu n] [--fan id|all] [--hold] [--duration sec] [--force] [{ThunderMasterDetector.AllowOption}] [--json]");
             return ExitUsage;
         }
 
@@ -72,7 +68,7 @@ internal static class Program
             return ExitUsage;
         }
 
-        CliOptions options = ParseOptions(args[1..], allowHold: true);
+        CliOptions options = ParseOptions(args[1..], allowHold: true, allowThunderMaster: true);
         if (options.HelpRequested)
         {
             return ExitOk;
@@ -84,7 +80,7 @@ internal static class Program
             return ExitUsage;
         }
 
-        return RunHardware(options, (controller, parsed) =>
+        return WithFanWriter(options.AllowThunderMaster, () => RunHardware(options, (controller, parsed) =>
         {
             if (parsed.Hold || parsed.DurationSeconds is not null)
             {
@@ -96,14 +92,35 @@ internal static class Program
 
             WriteReport(controller.SetDuty(percent, parsed.GpuIndex, parsed.CoolerId, parsed.Force), parsed);
             return ExitOk;
-        });
+        }));
+    }
+
+    private static int RunAuto(string[] args)
+    {
+        CliOptions options = ParseOptions(args, allowThunderMaster: true);
+        if (options.HelpRequested)
+        {
+            return ExitOk;
+        }
+
+        if (options.UsageError is string error)
+        {
+            Console.Error.WriteLine(error);
+            return ExitUsage;
+        }
+
+        return WithFanWriter(options.AllowThunderMaster, () => RunHardware(options, (controller, parsed) =>
+        {
+            WriteReport(controller.SetAuto(parsed.GpuIndex, parsed.CoolerId), parsed);
+            return ExitOk;
+        }));
     }
 
     private static int RunFanStop(string[] args)
     {
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("Usage: otc fan-stop <on|off> [--gpu n] [--fan id|all] [--json]");
+            Console.Error.WriteLine($"Usage: otc fan-stop <on|off> [--gpu n] [--fan id|all] [{ThunderMasterDetector.AllowOption}] [--json]");
             return ExitUsage;
         }
 
@@ -120,16 +137,28 @@ internal static class Program
             return ExitUsage;
         }
 
-        return RunHardware(args[1..], (controller, options) =>
+        CliOptions options = ParseOptions(args[1..], allowThunderMaster: true);
+        if (options.HelpRequested)
         {
-            WriteReport(controller.SetFanStop(enabled.Value, options.GpuIndex, options.CoolerId), options);
             return ExitOk;
-        });
+        }
+
+        if (options.UsageError is string error)
+        {
+            Console.Error.WriteLine(error);
+            return ExitUsage;
+        }
+
+        return WithFanWriter(options.AllowThunderMaster, () => RunHardware(options, (controller, parsed) =>
+        {
+            WriteReport(controller.SetFanStop(enabled.Value, parsed.GpuIndex, parsed.CoolerId), parsed);
+            return ExitOk;
+        }));
     }
 
     private static int RunFloor(string[] args)
     {
-        CliOptions options = ParseOptions(args, allowHold: false, allowCurve: true);
+        CliOptions options = ParseOptions(args, allowHold: false, allowCurve: true, allowThunderMaster: true);
         if (options.HelpRequested)
         {
             return ExitOk;
@@ -168,12 +197,12 @@ internal static class Program
         }
 
         CurveEvaluator.Validate(config);
-        return RunHardware(options, (controller, parsed) => RunLoop(controller, parsed, config));
+        return WithFanWriter(options.AllowThunderMaster, () => RunHardware(options, (controller, parsed) => RunLoop(controller, parsed, config)));
     }
 
     private static int RunCurve(string[] args)
     {
-        CliOptions options = ParseOptions(args, allowHold: false, allowCurve: true);
+        CliOptions options = ParseOptions(args, allowHold: false, allowCurve: true, allowThunderMaster: true);
         if (options.HelpRequested)
         {
             return ExitOk;
@@ -195,7 +224,7 @@ internal static class Program
         CurveConfig config = JsonSerializer.Deserialize(json, OtcJsonContext.Default.CurveConfig)
             ?? throw new JsonException($"Failed to parse curve config '{options.ConfigPath}'.");
         CurveEvaluator.Validate(config);
-        return RunHardware(options, (controller, parsed) => RunLoop(controller, parsed, config));
+        return WithFanWriter(options.AllowThunderMaster, () => RunHardware(options, (controller, parsed) => RunLoop(controller, parsed, config)));
     }
 
     private static int RunLoop(NvFanController controller, CliOptions options, CurveConfig config)
@@ -389,51 +418,9 @@ internal static class Program
         }
     }
 
-    private static int RunWriter(string[] args, Func<int> action)
+    internal static int WithFanWriter(bool allowThunderMaster, Func<int> action)
     {
-        if (IsHelpRequest(args))
-        {
-            return action();
-        }
-
-        return WithFanWriter(action);
-    }
-
-    private static bool IsHelpRequest(string[] args)
-    {
-        for (int i = 0; i < args.Length; i++)
-        {
-            string arg = args[i];
-            if (arg is "-h" or "--help")
-            {
-                return true;
-            }
-
-            if (i + 1 >= args.Length)
-            {
-                continue;
-            }
-
-            if (arg is "--config" or "--fan")
-            {
-                i++;
-                continue;
-            }
-
-            bool numeric = arg is "--gpu" or "--duration" or "--min" or "--max" or "--interval";
-            bool fractional = arg is "--ramp-start" or "--ramp-end" or "--hysteresis";
-            if ((numeric && int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-                || (fractional && double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out _)))
-            {
-                i++;
-            }
-        }
-
-        return false;
-    }
-
-    internal static int WithFanWriter(Func<int> action)
-    {
+        ThunderMasterDetector.EnsureNotRunning(allowThunderMaster);
         using FanWriterLock? gate = FanWriterLock.TryAcquire(TimeSpan.Zero);
         if (gate is null)
         {
@@ -485,7 +472,7 @@ internal static class Program
         return ExitUsage;
     }
 
-    private static CliOptions ParseOptions(string[] args, bool allowHold = false, bool allowCurve = false)
+    private static CliOptions ParseOptions(string[] args, bool allowHold = false, bool allowCurve = false, bool allowThunderMaster = false)
     {
         CliOptions options = new();
         for (int i = 0; i < args.Length; i++)
@@ -519,6 +506,9 @@ internal static class Program
                     break;
                 case "--force":
                     options.Force = true;
+                    break;
+                case ThunderMasterDetector.AllowOption when allowThunderMaster:
+                    options.AllowThunderMaster = true;
                     break;
                 case "--hold" when allowHold:
                     options.Hold = true;
@@ -569,22 +559,24 @@ internal static class Program
 
             Usage:
               otc status [--gpu n] [--json] [--no-color]
-              otc set <percent> [--gpu n] [--fan id|all] [--hold] [--duration sec] [--force] [--json]
-              otc auto [--gpu n] [--fan id|all] [--json]
-              otc fan-stop <on|off> [--gpu n] [--fan id|all] [--json]
-              otc floor [--min <pct>] [--ramp-start C] [--ramp-end C] [--max pct] [--hysteresis C] [--interval sec] [--gpu n] [--fan id|all]
-              otc curve --config <path.json> [--interval sec] [--gpu n] [--fan id|all]
-              otc run [--config <path.json>]
-              otc service install [--config <path.json>] [--no-start] [--reset-config]
+              otc set <percent> [--gpu n] [--fan id|all] [--hold] [--duration sec] [--force] [--allow-thundermaster] [--json]
+              otc auto [--gpu n] [--fan id|all] [--allow-thundermaster] [--json]
+              otc fan-stop <on|off> [--gpu n] [--fan id|all] [--allow-thundermaster] [--json]
+              otc floor [--min <pct>] [--ramp-start C] [--ramp-end C] [--max pct] [--hysteresis C] [--interval sec] [--gpu n] [--fan id|all] [--allow-thundermaster]
+              otc curve --config <path.json> [--interval sec] [--gpu n] [--fan id|all] [--allow-thundermaster]
+              otc run [--config <path.json>] [--allow-thundermaster]
+              otc service install [--config <path.json>] [--no-start] [--reset-config] [--allow-thundermaster]
               otc service uninstall [--purge]
-              otc service start|stop
+              otc service start [--allow-thundermaster]
+              otc service stop
               otc service status [--json]
-              otc service run [--config <path.json>]
+              otc service run [--config <path.json>] [--allow-thundermaster]
 
             With no curve flags, otc floor uses the balanced profile: 35% floor, ramp 45-80 C, 83 C emergency, 2 C hysteresis.
             Explicit curve flags keep the previous defaults (ramp 60-80 C, emergency 90 C) and still require --min.
             --hold / --duration best-effort restore the previous fan policy on timeout, Ctrl+C, or console close.
-            set, auto, fan-stop, floor, curve, and run refuse to start while another otc writer owns the fans.
+            set, auto, fan-stop, floor, curve, run, and the Windows service refuse to start while ThunderMaster (ThPanel.exe) is running unless --allow-thundermaster is set.
+            Those commands also refuse to start while another otc writer owns the fans.
             """);
     }
 
@@ -599,6 +591,8 @@ internal static class Program
         public bool NoColor { get; set; }
 
         public bool Force { get; set; }
+
+        public bool AllowThunderMaster { get; set; }
 
         public bool Hold { get; set; }
 

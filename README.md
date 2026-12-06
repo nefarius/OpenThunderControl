@@ -29,7 +29,7 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - Windows x64 only for live GPU control. There is no Linux NVAPI equivalent.
 - NVAPI fan-cooler structs are the private/partner layout used by ThunderMaster 4.18.0.4 and driver 621.x. A future NVIDIA driver can reject an incompatible struct version.
 - Fan Stop uses `ClientFanArbiters*`. Cards that only expose `ClientFanPolicies*` report that Fan Stop is unsupported.
-- Do not run ThunderMaster (or another fan controller) at the same time as `otc`. `set`, `auto`, `fan-stop`, `floor`, `curve`, and `run` refuse to start while another `otc` writer holds the fan lock. `otc status` stays read-only.
+- `set`, `auto`, `fan-stop`, `floor`, `curve`, `run`, and the Windows service refuse to start while Palit ThunderMaster (`ThPanel.exe`) is running. `--allow-thundermaster`, or `"allowThunderMaster": true` in the service config, skips that check. Those commands also refuse to start while another `otc` writer holds the fan lock. `otc status` stays read-only.
 - The Windows service runs as LocalSystem and is the supported way to keep the curve across logoff and shutdown. A console `otc floor` / `otc run` does not receive those control events.
 - This project is not affiliated with NVIDIA, Palit, or ThunderMaster.
 
@@ -81,7 +81,7 @@ otc service uninstall
 | `%ProgramData%\OpenThunderControl\config.json` | Active curve. Created from the balanced default, or from `--config`, unless the file already exists. Install limits this directory to SYSTEM and Administrators |
 | `%ProgramData%\OpenThunderControl\otc.log` | Log, rotated to `otc.log.1` at 1 MiB |
 
-`--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
+`--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it and does not check for ThunderMaster. A start, including the one install performs without `--no-start`, fails while `ThPanel.exe` is running unless `--allow-thundermaster` is set or the config sets `allowThunderMaster`. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
 
 ### Curve
 
@@ -156,15 +156,15 @@ dotnet tool install --global --add-source artifacts/nupkg OpenThunderControl
 
 ```text
 otc status [--gpu <idx>] [--json] [--no-color]
-otc set <percent> [--gpu <idx>] [--fan <id|all>] [--hold] [--duration <sec>] [--force] [--json]
-otc auto [--gpu <idx>] [--fan <id|all>] [--json]
-otc fan-stop <on|off> [--gpu <idx>] [--fan <id|all>] [--json]
-otc floor [--min <pct>] [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
-otc curve --config <path.json> [--interval <sec>] [--gpu <idx>] [--fan <id|all>]
-otc run [--config <path.json>]
-otc service install [--config <path.json>] [--no-start] [--reset-config]
+otc set <percent> [--gpu <idx>] [--fan <id|all>] [--hold] [--duration <sec>] [--force] [--allow-thundermaster] [--json]
+otc auto [--gpu <idx>] [--fan <id|all>] [--allow-thundermaster] [--json]
+otc fan-stop <on|off> [--gpu <idx>] [--fan <id|all>] [--allow-thundermaster] [--json]
+otc floor [--min <pct>] [--ramp-start <C>] [--ramp-end <C>] [--max <pct>] [--hysteresis <C>] [--interval <sec>] [--gpu <idx>] [--fan <id|all>] [--allow-thundermaster]
+otc curve --config <path.json> [--interval <sec>] [--gpu <idx>] [--fan <id|all>] [--allow-thundermaster]
+otc run [--config <path.json>] [--allow-thundermaster]
+otc service install [--config <path.json>] [--no-start] [--reset-config] [--allow-thundermaster]
 otc service uninstall [--purge]
-otc service start
+otc service start [--allow-thundermaster]
 otc service stop
 otc service status [--json]
 ```
