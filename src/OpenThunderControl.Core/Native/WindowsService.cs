@@ -82,7 +82,7 @@ public static partial class WindowsServiceManager
                 try
                 {
                     Configure(service);
-                    SeedConfig(seedConfigPath, resetConfig, allowThunderMaster);
+                    SeedConfig(seedConfigPath, resetConfig);
                 }
                 catch
                 {
@@ -853,7 +853,7 @@ public static partial class WindowsServiceManager
         return false;
     }
 
-    private static string SeedConfig(string? seedConfigPath, bool resetConfig, bool allowThunderMaster)
+    private static string SeedConfig(string? seedConfigPath, bool resetConfig)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
         GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
@@ -879,11 +879,8 @@ public static partial class WindowsServiceManager
                 loaded = ServiceConfig.Default();
             }
 
-            if (allowThunderMaster)
-            {
-                loaded = loaded with { AllowThunderMaster = true };
-            }
-
+            // --allow-thundermaster is a one-shot start argument. It is not copied into the
+            // saved config, including a fresh file written by --no-start.
             ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
         }
 
@@ -1210,12 +1207,12 @@ public static class WindowsServiceHost
 
                 if (!settled)
                 {
-                    markerConfirmed = ClearConfirmedMarker(logger);
+                    markerConfirmed = ConfirmSessionlessStop(logger);
                 }
             }
             catch (OperationCanceledException)
             {
-                markerConfirmed = ClearConfirmedMarker(new RollingFileLogger(OtcPaths.LogPath));
+                markerConfirmed = ConfirmSessionlessStop(new RollingFileLogger(OtcPaths.LogPath));
             }
             catch (FanRestoreException ex)
             {
@@ -1302,6 +1299,14 @@ public static class WindowsServiceHost
             s_checkpoint = state is StartPending or StopPending ? s_checkpoint + 1 : 0;
             PublishStatus(s_state, accepted, s_checkpoint, waitHint, exitCode);
         }
+    }
+
+    private static bool ConfirmSessionlessStop(RollingFileLogger logger)
+    {
+        MarkerStatus pendingBefore = FanRestorePending.Read().Status;
+        MarkerStatus unverified = FanRestorePending.ReadUnverified();
+        bool cleared = ClearConfirmedMarker(logger);
+        return FanRestorePending.SessionlessStopConfirmsRestore(pendingBefore, unverified, cleared);
     }
 
     private static bool ClearConfirmedMarker(RollingFileLogger logger)

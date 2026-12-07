@@ -81,7 +81,7 @@ otc service uninstall
 | `%ProgramData%\OpenThunderControl\config.json` | Active curve. Created from the balanced default, or from `--config`, unless the file already exists. Install limits this directory to SYSTEM and Administrators |
 | `%ProgramData%\OpenThunderControl\otc.log` | Log, rotated to `otc.log.1` at 1 MiB |
 
-`--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it and does not check for ThunderMaster. A start, including the one install performs without `--no-start`, fails while `ThPanel.exe` is running unless `--allow-thundermaster` is set or the config sets `allowThunderMaster`. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
+`--reset-config` replaces the seeded config and gives that directory and file to SYSTEM and Administrators. An existing config is rejected when another identity owns it or can change it, unless `--reset-config` replaces it. A read-only grant does not count as write access. `--no-start` registers the service without starting it and does not check for ThunderMaster. A start, including the one install performs without `--no-start`, fails while `ThPanel.exe` is running unless `--allow-thundermaster` is set or the config sets `allowThunderMaster`. The flag applies only to that start and is not written into the service config. A later automatic or recovery start still uses the saved `allowThunderMaster` value. `--purge` on uninstall also deletes the ProgramData directory. The config is kept otherwise.
 
 ### Curve
 
@@ -125,7 +125,7 @@ otc service uninstall
 
   `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1, or `fan-restore.unverified` is present, and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
 - If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
-- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled when `fan-restore.unverified` is absent. Cancellation before that session does not clear a marker left by an earlier run.
+- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled when `fan-restore.unverified` is absent. Cancellation before that session does not clear a marker left by an earlier run, and it does not remove `fan-restore.unverified`. An unreadable confirmation record also keeps that refusal.
 
 `otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 

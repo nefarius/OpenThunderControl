@@ -122,6 +122,47 @@ public sealed class FanRestorePendingTests
         Assert.Equal(
             RestoreSettlement.Settled,
             FanRestorePending.Classify(1, MarkerStatus.Absent, MarkerStatus.Present, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.UnreadableSettled,
+            FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Unknown, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.UnreadableSettled,
+            FanRestorePending.Classify(2, MarkerStatus.Absent, MarkerStatus.Unknown, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.Clear,
+            FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Present, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.Clear,
+            FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Unknown));
+    }
+
+    [Fact]
+    public void ASessionlessStopDoesNotConfirmAMarkerlessUnverifiedRestore()
+    {
+        Assert.False(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Absent,
+            MarkerStatus.Present,
+            markerCleared: true));
+        Assert.False(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Absent,
+            MarkerStatus.Unknown,
+            markerCleared: true));
+        Assert.True(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Absent,
+            MarkerStatus.Absent,
+            markerCleared: true));
+        Assert.True(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Present,
+            MarkerStatus.Present,
+            markerCleared: true));
+        Assert.False(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Unknown,
+            MarkerStatus.Absent,
+            markerCleared: true));
+        Assert.False(FanRestorePending.SessionlessStopConfirmsRestore(
+            MarkerStatus.Absent,
+            MarkerStatus.Absent,
+            markerCleared: false));
     }
 
     [Fact]

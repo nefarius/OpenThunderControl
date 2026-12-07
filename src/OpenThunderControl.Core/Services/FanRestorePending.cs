@@ -42,6 +42,21 @@ internal static class FanRestorePending
         return workerExitCode;
     }
 
+    internal static bool SessionlessStopConfirmsRestore(
+        MarkerStatus pendingBefore,
+        MarkerStatus unverified,
+        bool markerCleared)
+    {
+        if (!markerCleared || pendingBefore == MarkerStatus.Unknown)
+        {
+            return false;
+        }
+
+        // No fan session ran. An absent marker does not confirm an earlier unverified
+        // restore, and an unreadable unverified record is not proof the obligation is gone.
+        return pendingBefore == MarkerStatus.Present || unverified == MarkerStatus.Absent;
+    }
+
     public static bool NeedsConfirmation(uint win32ExitCode, bool pending)
     {
         return win32ExitCode == 1 || pending;
@@ -77,9 +92,12 @@ internal static class FanRestorePending
         }
 
         bool isPending = pending == MarkerStatus.Present;
+        // A retained markerless obligation stays in force when the confirmation record is
+        // missing or unreadable. A present confirmation record is the exclusion: that run
+        // was settled, so stop and uninstall are not held for the older file.
         bool retainedMarkerless = unverifiedRetained
             && pending == MarkerStatus.Absent
-            && settled == MarkerStatus.Absent;
+            && settled != MarkerStatus.Present;
         if (!NeedsConfirmation(win32ExitCode, isPending) && !retainedMarkerless)
         {
             return RestoreSettlement.Clear;
