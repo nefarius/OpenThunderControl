@@ -151,8 +151,7 @@ public static partial class WindowsServiceManager
     public static void Start(bool allowThunderMaster = false)
     {
         RequireElevated();
-        bool allowed = allowThunderMaster
-            || (File.Exists(OtcPaths.ConfigPath) && ServiceConfig.Load(OtcPaths.ConfigPath).AllowThunderMaster);
+        bool allowed = allowThunderMaster || SavedConfigAllowsThunderMaster();
         ThunderMasterDetector.EnsureNotRunning(allowed, forService: true);
         unsafe
         {
@@ -833,6 +832,16 @@ public static partial class WindowsServiceManager
         }
     }
 
+    private static bool SavedConfigAllowsThunderMaster()
+    {
+        if (!File.Exists(OtcPaths.ConfigPath))
+        {
+            return false;
+        }
+
+        return ServiceConfig.Load(OtcPaths.ConfigPath, () => RequireTrustedConfig()).AllowThunderMaster;
+    }
+
     private static bool InstallAllowsThunderMaster(string? seedConfigPath, bool resetConfig, bool allowThunderMaster)
     {
         if (allowThunderMaster)
@@ -1165,9 +1174,8 @@ public static class WindowsServiceHost
                     configPath,
                     () => WindowsServiceManager.RequireTrustedConfig(configPath));
                 RollingFileLogger logger = new(OtcPaths.LogPath);
-                ThunderMasterDetector.EnsureNotRunning(
-                    allowFromStart || config.AllowThunderMaster,
-                    forService: true);
+                bool allowThunderMaster = allowFromStart || config.AllowThunderMaster;
+                ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true);
                 bool sessionOpened = false;
                 FanControlRunner runner = new(
                     () => new NvFanController(),
@@ -1191,6 +1199,8 @@ public static class WindowsServiceHost
                     {
                         try
                         {
+                            // ThunderMaster can start while this worker waits for the fan-writer lock.
+                            ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true);
                             runner.Run(config, s_cancel.Token, restoreAutomatic: true);
                         }
                         catch (FanRestoreException)
