@@ -42,6 +42,35 @@ internal static class FanRestorePending
         return workerExitCode;
     }
 
+    internal static uint PublishedStopCode(uint reportedExitCode, MarkerStatus unverifiedAfterStop)
+    {
+        if (reportedExitCode != 0 && unverifiedAfterStop == MarkerStatus.Present)
+        {
+            return 1;
+        }
+
+        return reportedExitCode;
+    }
+
+    internal static bool RetireStaleUnverifiedOnCleanStop(uint win32ExitCode)
+    {
+        return RetireStaleUnverifiedOnCleanStop(MarkerPath, win32ExitCode);
+    }
+
+    internal static bool RetireStaleUnverifiedOnCleanStop(string markerPath, uint win32ExitCode)
+    {
+        if (win32ExitCode != 0
+            || Read(markerPath).Status != MarkerStatus.Absent
+            || ReadSettled(markerPath) != MarkerStatus.Absent
+            || ReadUnverified(markerPath) != MarkerStatus.Present)
+        {
+            return false;
+        }
+
+        Clear(UnverifiedPath(markerPath));
+        return true;
+    }
+
     internal static bool SessionlessStopConfirmsRestore(
         MarkerStatus pendingBefore,
         MarkerStatus unverified,
@@ -93,11 +122,13 @@ internal static class FanRestorePending
 
         bool isPending = pending == MarkerStatus.Present;
         // A retained markerless obligation stays in force when the confirmation record is
-        // missing or unreadable. A present confirmation record is the exclusion: that run
-        // was settled, so stop and uninstall are not held for the older file.
+        // missing or unreadable, except a clean exit 0. An older worker reports 0 and
+        // removes the pending marker without deleting this file, so that exit retires it.
+        // A present confirmation record is the other exclusion.
         bool retainedMarkerless = unverifiedRetained
             && pending == MarkerStatus.Absent
-            && settled != MarkerStatus.Present;
+            && settled != MarkerStatus.Present
+            && !(win32ExitCode == 0 && settled == MarkerStatus.Absent);
         if (!NeedsConfirmation(win32ExitCode, isPending) && !retainedMarkerless)
         {
             return RestoreSettlement.Clear;

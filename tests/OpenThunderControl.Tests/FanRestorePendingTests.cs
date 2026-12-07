@@ -134,6 +134,12 @@ public sealed class FanRestorePendingTests
         Assert.Equal(
             RestoreSettlement.Clear,
             FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Unknown));
+        Assert.Equal(
+            RestoreSettlement.Clear,
+            FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Absent, unverifiedRetained: true));
+        Assert.Equal(1u, FanRestorePending.PublishedStopCode(2, MarkerStatus.Present));
+        Assert.Equal(0u, FanRestorePending.PublishedStopCode(0, MarkerStatus.Present));
+        Assert.Equal(2u, FanRestorePending.PublishedStopCode(2, MarkerStatus.Absent));
     }
 
     [Fact]
@@ -217,6 +223,23 @@ public sealed class FanRestorePendingTests
         FanRestorePending.NoteReportedStop(marker, 1);
         Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
         Assert.Equal(MarkerStatus.Present, FanRestorePending.Read(marker).Status);
+    }
+
+    [Fact]
+    public void ACleanExitRetiresAnUnverifiedRecordTheWorkerCouldNotDelete()
+    {
+        using TempDir dir = new();
+        string marker = Path.Combine(dir.Path, "fan-restore.pending");
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+
+        Assert.True(FanRestorePending.RetireStaleUnverifiedOnCleanStop(marker, 0));
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+        Assert.False(FanRestorePending.RetireStaleUnverifiedOnCleanStop(marker, 0));
+
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.False(FanRestorePending.RetireStaleUnverifiedOnCleanStop(marker, 1));
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
     }
 
     [Fact]

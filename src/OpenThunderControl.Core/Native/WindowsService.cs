@@ -151,12 +151,22 @@ public static partial class WindowsServiceManager
     public static void Start(bool allowThunderMaster = false)
     {
         RequireElevated();
-        bool allowed = allowThunderMaster || SavedConfigAllowsThunderMaster();
-        ThunderMasterDetector.EnsureNotRunning(allowed, forService: true);
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
-            using CloseServiceHandleSafeHandle service = Open(manager, ServiceStart, missingOk: false);
+            using CloseServiceHandleSafeHandle service = Open(
+                manager,
+                ServiceStart | ServiceQueryStatus,
+                missingOk: false);
+            SERVICE_STATUS_CURRENT_STATE state = ReadProcess(service).dwCurrentState;
+            if (state is SERVICE_STATUS_CURRENT_STATE.SERVICE_RUNNING
+                or SERVICE_STATUS_CURRENT_STATE.SERVICE_START_PENDING)
+            {
+                return;
+            }
+
+            bool allowed = allowThunderMaster || SavedConfigAllowsThunderMaster();
+            ThunderMasterDetector.EnsureNotRunning(allowed, forService: true);
             Start(service, allowThunderMaster);
         }
     }
@@ -696,6 +706,7 @@ public static partial class WindowsServiceManager
         {
             case RestoreSettlement.Clear:
             case RestoreSettlement.Settled:
+                FanRestorePending.RetireStaleUnverifiedOnCleanStop(win32ExitCode);
                 return;
             case RestoreSettlement.UnreadablePending:
                 throw new NvApiException(
@@ -1184,7 +1195,8 @@ public static class WindowsServiceHost
                     {
                         sessionOpened = true;
                         FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId);
-                    });
+                    },
+                    beforeSession: () => ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true));
                 bool settled = false;
                 while (!s_cancel.IsCancellationRequested)
                 {
@@ -1259,6 +1271,7 @@ public static class WindowsServiceHost
         try
         {
             FanRestorePending.NoteReportedStop(reported);
+            reported = FanRestorePending.PublishedStopCode(reported, FanRestorePending.ReadUnverified());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

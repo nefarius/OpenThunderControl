@@ -29,6 +29,44 @@ public sealed class FanControlRunnerTests
     }
 
     [Fact]
+    public void AdmissionRunsAgainAfterAStartupRetryAndARefusalDoesNotOpenASession()
+    {
+        int created = 0;
+        int admitted = 0;
+        int waits = 0;
+        FakeNvApiBackend backend = new();
+        FanControlRunner runner = new(
+            () =>
+            {
+                created++;
+                if (created == 1)
+                {
+                    throw new NvApiException("nvlddmkm is not ready.");
+                }
+
+                return new NvFanController(backend);
+            },
+            wait: (_, _) => ++waits > 1,
+            beforeSession: () => admitted++);
+        runner.Run(ServiceConfig.Default() with { StartupRetrySeconds = 30, FanStop = null }, CancellationToken.None);
+        Assert.Equal(2, created);
+        Assert.Equal(2, admitted);
+
+        bool opened = false;
+        FanControlRunner refused = new(
+            () =>
+            {
+                opened = true;
+                throw new InvalidOperationException("session opened");
+            },
+            beforeSession: () => throw new NvApiException("ThunderMaster is running."));
+        NvApiException ex = Assert.Throws<NvApiException>(() =>
+            refused.Run(ServiceConfig.Default() with { StartupRetrySeconds = 30 }, CancellationToken.None));
+        Assert.Contains("ThunderMaster", ex.Message, StringComparison.Ordinal);
+        Assert.False(opened);
+    }
+
+    [Fact]
     public void StartupGivesUpWhenTheRetryWindowIsClosed()
     {
         FanControlRunner runner = new(() => throw new NvApiException("nvlddmkm is not ready."));
