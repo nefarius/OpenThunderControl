@@ -31,6 +31,8 @@ public static partial class WindowsServiceManager
     private const uint ServiceChangeConfig = 0x0002;
     private const uint ServiceNoChange = 0xFFFFFFFFu;
     private const int RecoveryQuietSeconds = 30;
+    private const string UnconfirmedAutomaticControl =
+        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry. If ThunderMaster is running, stop it or pass --allow-thundermaster; that does not bypass the fan-writer lock.";
 
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorServiceExists = 1073;
@@ -300,6 +302,7 @@ public static partial class WindowsServiceManager
         ReadOnlySpan<string> arguments = allowThunderMaster
             ? [ServiceName, ThunderMasterDetector.AllowOption]
             : ReadOnlySpan<string>.Empty;
+        CaptureMarkerlessExitObligation();
         if (!PInvoke.StartService(service, arguments))
         {
             int error = Marshal.GetLastPInvokeError();
@@ -648,13 +651,48 @@ public static partial class WindowsServiceManager
         }
     }
 
+    internal static void CaptureMarkerlessExitObligation()
+    {
+        if (TryReadServiceWin32ExitCode() == 1)
+        {
+            FanRestorePending.RetainUnverifiedIfMarkerless();
+        }
+    }
+
+    private static uint? TryReadServiceWin32ExitCode()
+    {
+        try
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryStatus, missingOk: true);
+            if (service.IsInvalid)
+            {
+                return null;
+            }
+
+            return ReadProcess(service).dwWin32ExitCode;
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException)
+        {
+            return null;
+        }
+    }
+
     private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
     {
         MarkerRead marker = FanRestorePending.Read();
+        MarkerStatus retained = FanRestorePending.ReadUnverified();
+        if (retained == MarkerStatus.Unknown && marker.Status != MarkerStatus.Present)
+        {
+            throw new NvApiException(
+                "Fan restoration could not be verified because the unverified-restore record could not be read.");
+        }
+
         RestoreSettlement settlement = FanRestorePending.Classify(
             win32ExitCode,
             marker.Status,
-            FanRestorePending.ReadSettled());
+            FanRestorePending.ReadSettled(),
+            unverifiedRetained: retained == MarkerStatus.Present);
         switch (settlement)
         {
             case RestoreSettlement.Clear:
@@ -667,8 +705,7 @@ public static partial class WindowsServiceManager
                 throw new NvApiException(
                     "Fan restoration could not be verified because the confirmation record could not be read.");
             case RestoreSettlement.Unverified:
-                throw new NvApiException(
-                    "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                throw new NvApiException(UnconfirmedAutomaticControl);
             case RestoreSettlement.VerifyPending:
                 if (!FanRestorePending.NamesEveryGpu(marker.Targets))
                 {
@@ -678,8 +715,7 @@ public static partial class WindowsServiceManager
 
                 if (!AutomaticControlIsConfirmed(marker.Targets))
                 {
-                    throw new NvApiException(
-                        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                    throw new NvApiException(UnconfirmedAutomaticControl);
                 }
 
                 FanRestorePending.Settle();
@@ -1109,6 +1145,15 @@ public static class WindowsServiceHost
             return;
         }
 
+        // The previous Win32 exit code is still the stopped service's code until the first status update.
+        try
+        {
+            WindowsServiceManager.CaptureMarkerlessExitObligation();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
         SetState(StartPending, 0, 3000);
         s_cancel = new CancellationTokenSource();
         uint exitCode = 0;
@@ -1192,7 +1237,16 @@ public static class WindowsServiceHost
         worker.Join();
         s_cancel.Dispose();
         s_cancel = null;
-        SetState(Stopped, 0, 0, FanRestorePending.StopExitCode(exitCode, markerConfirmed));
+        uint reported = FanRestorePending.StopExitCode(exitCode, markerConfirmed);
+        try
+        {
+            FanRestorePending.NoteReportedStop(reported);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        SetState(Stopped, 0, 0, reported);
     }
 
     private static unsafe bool AllowsThunderMasterArgument(uint argc, PWSTR* argv)

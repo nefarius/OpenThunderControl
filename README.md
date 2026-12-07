@@ -29,7 +29,7 @@ The library is split from the CLI so the same controller can be reused. Hardware
 - Windows x64 only for live GPU control. There is no Linux NVAPI equivalent.
 - NVAPI fan-cooler structs are the private/partner layout used by ThunderMaster 4.18.0.4 and driver 621.x. A future NVIDIA driver can reject an incompatible struct version.
 - Fan Stop uses `ClientFanArbiters*`. Cards that only expose `ClientFanPolicies*` report that Fan Stop is unsupported.
-- `set`, `auto`, `fan-stop`, `floor`, `curve`, `run`, and the Windows service refuse to start while Palit ThunderMaster (`ThPanel.exe`) is running. `--allow-thundermaster`, or `"allowThunderMaster": true` in the service config, skips that check. Those commands also refuse to start while another `otc` writer holds the fan lock. `otc status` stays read-only.
+- `set`, `auto`, `fan-stop`, `floor`, `curve`, `run`, and the Windows service refuse to start while Palit ThunderMaster (`ThPanel.exe`) is running. `--allow-thundermaster`, or `"allowThunderMaster": true` in the service config, skips that check. CLI writers (`set`, `auto`, `fan-stop`, `floor`, `curve`, and `run`) also refuse to start while another `otc` writer holds the fan lock. The Windows service waits for that lock. Its Service Control Manager status can be Running while the worker is still waiting, so Running does not mean the curve has been applied. `otc status` stays read-only.
 - The Windows service runs as LocalSystem and is the supported way to keep the curve across logoff and shutdown. A console `otc floor` / `otc run` does not receive those control events.
 - This project is not affiliated with NVIDIA, Palit, or ThunderMaster.
 
@@ -106,7 +106,7 @@ otc service uninstall
 - The service records each captured GPU's PCI identity, and the selected cooler, when a fan session opens. Recording the only card with that identity again, at a new index, replaces the old index. If two indexes with that identity are already recorded, capturing one card at a new index keeps both old indexes and adds the new one, so the marker can name more indexes than cards that are present. A recorded index is kept when that card disappears, and the marker stays while fewer cards with that identity are present than indexes were recorded. A captured card cannot be told apart from a different card with the same PCI identity. That includes a card that was never recorded, and a recorded card whose index was replaced because a different card with the same identity was captured alone later. Confirmation can then succeed while the earlier card is absent. A later edit to `config.json` does not move or clear that obligation. An older marker entry with no PCI identity is confirmed only when a single GPU is present at that index. That check counts every enumerated GPU. Fan control is read only for a GPU the marker names.
 - A recorded cooler that is not automatic blocks the command. `otc auto` clears that block only when it leaves those recorded coolers automatic.
 - An unreadable marker or an unreadable confirmation record stops the command before any hardware check. `otc auto` does not fix either of those.
-- After the recorded coolers are confirmed, the command stores that confirmation and removes the marker. A later stop or uninstall accepts it even when the service's last exit code is still 1. Exit code 1 with neither a marker nor a confirmation still refuses, because those coolers were never recorded.
+- After the recorded coolers are confirmed, the command stores that confirmation and removes the marker. A later stop or uninstall accepts it even when the service's last exit code is still 1. Exit code 1 with neither a marker nor a confirmation still refuses, because those coolers were never recorded. That refusal is kept in `fan-restore.unverified`. A later stop that does not exit 0, including a ThunderMaster refusal, leaves the file in place.
 - A marker entry that does not name a GPU is never confirmed, and no command removes it. Stop and uninstall keep refusing while `fan-restore.pending` contains that entry. `otc service stop` reports that failure, keeps the service disabled for 30 seconds, and then restores the previous start type. A queued recovery restart can launch after that. Disable the service first and leave it disabled until the marker file is gone. `sc.exe stop` can return while the state is still `STOP_PENDING`. Query until `STATE` is `STOPPED` before `otc auto`. Until then the service can still hold the fan-writer lock, and `otc auto` fails.
 
   ```bat
@@ -115,7 +115,7 @@ otc service uninstall
   sc.exe query OpenThunderControl
   ```
 
-  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
+  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. `otc auto` refuses while `ThPanel.exe` is running unless `--allow-thundermaster` is set. That option does not bypass the fan-writer lock, and recorded coolers still have to be automatic before the marker is removed. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
 
   ```bat
   otc auto
@@ -123,9 +123,9 @@ otc service uninstall
   sc.exe config OpenThunderControl start= delayed-auto
   ```
 
-  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1 and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
+  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1, or `fan-restore.unverified` is present, and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
 - If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
-- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled. Cancellation before that session does not clear a marker left by an earlier run.
+- A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled when `fan-restore.unverified` is absent. Cancellation before that session does not clear a marker left by an earlier run.
 
 `otc service run` is the Service Control Manager entry point. Do not start it from a normal console.
 

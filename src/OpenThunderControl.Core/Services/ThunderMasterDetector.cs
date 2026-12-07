@@ -13,6 +13,8 @@ namespace OpenThunderControl.Services;
 
 public readonly record struct ThunderMasterProcess(uint ProcessId, string ProcessName, string? ExecutablePath);
 
+internal readonly record struct ImageVolume(uint DriveType, string DevicePath);
+
 internal readonly record struct ThunderMasterFileInfo(
     string? CompanyName,
     string? ProductName,
@@ -26,12 +28,15 @@ internal readonly record struct ThunderMasterFileInfo(
         || !string.IsNullOrWhiteSpace(OriginalFilename);
 }
 
-public static class ThunderMasterDetector
+public static partial class ThunderMasterDetector
 {
     public const string ImageName = "ThPanel.exe";
     public const string AllowOption = "--allow-thundermaster";
+    internal const uint FixedDriveType = 3;
 
     private const int ErrorInsufficientBuffer = 122;
+    private const int MaxVolumeResolutions = 8;
+    private const uint FileAttributeReparsePoint = 0x400;
     private const int ErrorNoMoreFiles = 18;
 
     public static ThunderMasterProcess? DetectRunning()
@@ -168,6 +173,14 @@ public static class ThunderMasterDetector
             return false;
         }
 
+        // UNC paths, mapped drives, and other volumes that are not fixed local disks are
+        // rejected before the image is opened. A false result still blocks: the caller treats
+        // an unread ThPanel.exe as ThunderMaster.
+        if (!IsFixedLocalImagePath(path))
+        {
+            return false;
+        }
+
         try
         {
             FileVersionInfo version = FileVersionInfo.GetVersionInfo(path);
@@ -207,6 +220,438 @@ public static class ThunderMasterDetector
         }
 
         return new string(buffer, 0, checked((int)size));
+    }
+
+    internal static bool IsFixedLocalImagePath(string path)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(6, 0, 6000))
+        {
+            return false;
+        }
+
+        return VolumeAllowsVersionInfo(path, QueryDrive, ComponentIsReparse, ResolveVolumePath);
+    }
+
+    internal static bool VolumeAllowsVersionInfo(
+        string path,
+        Func<string, ImageVolume?> queryVolume,
+        Func<string, bool>? componentIsReparse = null,
+        Func<string, string?>? resolveVolumePath = null)
+    {
+        ArgumentNullException.ThrowIfNull(queryVolume);
+        return VolumeAllowsVersionInfo(path, queryVolume, componentIsReparse, resolveVolumePath, 0);
+    }
+
+    private static bool VolumeAllowsVersionInfo(
+        string path,
+        Func<string, ImageVolume?> queryVolume,
+        Func<string, bool>? componentIsReparse,
+        Func<string, string?>? resolveVolumePath,
+        int depth)
+    {
+        if (depth > MaxVolumeResolutions || !TryNormalizeImagePath(path, out string normalized))
+        {
+            return false;
+        }
+
+        ImageVolume? volume = queryVolume(normalized);
+        if (volume is not ImageVolume found || IsNetworkDevice(found.DevicePath))
+        {
+            return false;
+        }
+
+        if (TryGetSubstTarget(found.DevicePath, out string substRoot))
+        {
+            string relative = normalized.Length > 3 ? normalized[3..] : string.Empty;
+            return VolumeAllowsVersionInfo(
+                JoinWin32(substRoot, relative),
+                queryVolume,
+                componentIsReparse,
+                resolveVolumePath,
+                depth + 1);
+        }
+
+        if (found.DriveType != FixedDriveType || !IsLocalDiskDevice(found.DevicePath))
+        {
+            return false;
+        }
+
+        if (componentIsReparse is not null && AnyComponentIsReparse(normalized, componentIsReparse))
+        {
+            return false;
+        }
+
+        if (resolveVolumePath is null)
+        {
+            return true;
+        }
+
+        return IsDriveRoot(resolveVolumePath(normalized), normalized);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static ImageVolume? QueryDrive(string path)
+    {
+        if (path.Length < 3)
+        {
+            return null;
+        }
+
+        string drive = path[..2];
+        if (!TryQueryDosDevice(drive, out string device))
+        {
+            return null;
+        }
+
+        // Mapped drives and subst targets are classified from the DOS device, without GetDriveType.
+        if (IsNetworkDevice(device) || TryGetSubstTarget(device, out _))
+        {
+            return new ImageVolume(0, device);
+        }
+
+        return new ImageVolume(DriveTypeOf(path[..3]), device);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static string? ResolveVolumePath(string path)
+    {
+        return QueryVolumePath(path);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool ComponentIsReparse(string path)
+    {
+        if (!TryFindAttributes(path, out uint attributes))
+        {
+            return true;
+        }
+
+        return (attributes & FileAttributeReparsePoint) != 0;
+    }
+
+    private static bool TryNormalizeImagePath(string path, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string text = path.Trim();
+        if (HasUncPrefix(text))
+        {
+            return false;
+        }
+
+        if (text.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase))
+        {
+            text = text[4..];
+            if (text.StartsWith("UNC\\", StringComparison.OrdinalIgnoreCase) || HasUncPrefix(text))
+            {
+                return false;
+            }
+        }
+
+        text = text.Replace('/', '\\');
+        if (HasUncPrefix(text)
+            || text.Length < 4
+            || !char.IsAsciiLetter(text[0])
+            || text[1] != ':'
+            || text[2] != '\\'
+            || text.Contains('*', StringComparison.Ordinal)
+            || text.Contains('?', StringComparison.Ordinal)
+            || text.IndexOf(':', 2) >= 0)
+        {
+            return false;
+        }
+
+        int start = 3;
+        while (start <= text.Length)
+        {
+            int next = text.IndexOf('\\', start);
+            if (next < 0)
+            {
+                next = text.Length;
+            }
+
+            if (next == start)
+            {
+                return false;
+            }
+
+            string segment = text[start..next];
+            if (segment is "." or "..")
+            {
+                return false;
+            }
+
+            if (next == text.Length)
+            {
+                break;
+            }
+
+            start = next + 1;
+        }
+
+        normalized = text;
+        return true;
+    }
+
+    private static bool HasUncPrefix(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"\\.\UNC\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return path.Length >= 2
+            && ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'));
+    }
+
+    private static bool IsNetworkDevice(string device)
+    {
+        return device.StartsWith(@"\Device\LanmanRedirector", StringComparison.OrdinalIgnoreCase)
+            || device.StartsWith(@"\Device\Mup", StringComparison.OrdinalIgnoreCase)
+            || device.StartsWith(@"\Device\Dfs", StringComparison.OrdinalIgnoreCase)
+            || device.StartsWith(@"\Device\WinDfs", StringComparison.OrdinalIgnoreCase)
+            || device.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase)
+            || device.StartsWith(@"\DosDevices\UNC\", StringComparison.OrdinalIgnoreCase)
+            || HasUncPrefix(device);
+    }
+
+    private static bool IsLocalDiskDevice(string device)
+    {
+        return device.StartsWith(@"\Device\HarddiskVolume", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryGetSubstTarget(string device, out string target)
+    {
+        target = string.Empty;
+        string? rest = null;
+        if (device.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase))
+        {
+            rest = device[4..];
+        }
+        else if (device.StartsWith(@"\DosDevices\", StringComparison.OrdinalIgnoreCase))
+        {
+            rest = device[@"\DosDevices\".Length..];
+        }
+
+        if (rest is null || rest.Length < 2 || !char.IsAsciiLetter(rest[0]) || rest[1] != ':')
+        {
+            return false;
+        }
+
+        if (rest.StartsWith("UNC\\", StringComparison.OrdinalIgnoreCase) || HasUncPrefix(rest))
+        {
+            return false;
+        }
+
+        if (rest.Length == 2)
+        {
+            rest += "\\";
+        }
+
+        target = rest;
+        return true;
+    }
+
+    private static string JoinWin32(string root, string relative)
+    {
+        string trimmed = relative.TrimStart('\\');
+        if (trimmed.Length == 0)
+        {
+            return root;
+        }
+
+        if (root.EndsWith('\\'))
+        {
+            return root + trimmed;
+        }
+
+        return root + "\\" + trimmed;
+    }
+
+    private static bool AnyComponentIsReparse(string path, Func<string, bool> componentIsReparse)
+    {
+        int index = 3;
+        while (index < path.Length)
+        {
+            int next = path.IndexOf('\\', index);
+            if (next < 0)
+            {
+                next = path.Length;
+            }
+
+            if (next == index || componentIsReparse(path[..next]))
+            {
+                return true;
+            }
+
+            index = next + 1;
+        }
+
+        return false;
+    }
+
+    private static bool IsDriveRoot(string? volume, string normalizedPath)
+    {
+        return volume is not null
+            && volume.Equals(normalizedPath[..3], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe bool TryQueryDosDevice(string drive, out string device)
+    {
+        device = string.Empty;
+        char* buffer = stackalloc char[1024];
+        fixed (char* name = drive)
+        {
+            uint written = QueryDosDeviceW(name, buffer, 1024);
+            if (written == 0)
+            {
+                if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
+                {
+                    return false;
+                }
+
+                char[] heap = new char[32768];
+                fixed (char* heapBuffer = heap)
+                {
+                    written = QueryDosDeviceW(name, heapBuffer, (uint)heap.Length);
+                    if (written == 0)
+                    {
+                        return false;
+                    }
+
+                    device = FirstString(heapBuffer, (int)Math.Min(written, (uint)heap.Length));
+                    return device.Length > 0;
+                }
+            }
+
+            device = FirstString(buffer, (int)Math.Min(written, 1024));
+            return device.Length > 0;
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe string? QueryVolumePath(string path)
+    {
+        char* buffer = stackalloc char[1024];
+        fixed (char* name = path)
+        {
+            if (GetVolumePathNameW(name, buffer, 1024) == 0)
+            {
+                char[] heap = new char[32768];
+                fixed (char* heapBuffer = heap)
+                {
+                    if (GetVolumePathNameW(name, heapBuffer, (uint)heap.Length) == 0)
+                    {
+                        return null;
+                    }
+
+                    string longVolume = FirstString(heapBuffer, heap.Length);
+                    return longVolume.Length == 0 ? null : longVolume;
+                }
+            }
+
+            string volume = FirstString(buffer, 1024);
+            return volume.Length == 0 ? null : volume;
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe uint DriveTypeOf(string root)
+    {
+        fixed (char* name = root)
+        {
+            return GetDriveTypeW(name);
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe bool TryFindAttributes(string path, out uint attributes)
+    {
+        attributes = 0;
+        Win32FindData data = default;
+        fixed (char* name = path)
+        {
+            nint handle = FindFirstFileW(name, &data);
+            if (handle == 0 || handle == -1)
+            {
+                return false;
+            }
+
+            _ = FindClose(handle);
+        }
+
+        attributes = data.FileAttributes;
+        return true;
+    }
+
+    private static unsafe string FirstString(char* buffer, int count)
+    {
+        int length = 0;
+        while (length < count && buffer[length] != '\0')
+        {
+            length++;
+        }
+
+        return length == 0 ? string.Empty : new string(buffer, 0, length);
+    }
+
+    [LibraryImport("KERNEL32.dll", EntryPoint = "GetDriveTypeW")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe partial uint GetDriveTypeW(char* rootPath);
+
+    [LibraryImport("KERNEL32.dll", EntryPoint = "GetVolumePathNameW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe partial int GetVolumePathNameW(char* fileName, char* volumePath, uint bufferLength);
+
+    [LibraryImport("KERNEL32.dll", EntryPoint = "QueryDosDeviceW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe partial uint QueryDosDeviceW(char* deviceName, char* targetPath, uint bufferLength);
+
+    [LibraryImport("KERNEL32.dll", EntryPoint = "FindFirstFileW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe partial nint FindFirstFileW(char* fileName, Win32FindData* data);
+
+    [LibraryImport("KERNEL32.dll", EntryPoint = "FindClose")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static partial int FindClose(nint handle);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private unsafe struct Win32FindData
+    {
+        public uint FileAttributes;
+        public uint CreationTimeLow;
+        public uint CreationTimeHigh;
+        public uint LastAccessTimeLow;
+        public uint LastAccessTimeHigh;
+        public uint LastWriteTimeLow;
+        public uint LastWriteTimeHigh;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint Reserved0;
+        public uint Reserved1;
+        public fixed char FileName[260];
+        public fixed char AlternateFileName[14];
     }
 
     private static bool Contains(string? value, string fragment)

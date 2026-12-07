@@ -113,6 +113,46 @@ public sealed class FanRestorePendingTests
         Assert.Equal(RestoreSettlement.UnreadablePending, FanRestorePending.Classify(1, MarkerStatus.Unknown, MarkerStatus.Present));
         Assert.Equal(RestoreSettlement.UnreadableSettled, FanRestorePending.Classify(1, MarkerStatus.Absent, MarkerStatus.Unknown));
         Assert.Equal(RestoreSettlement.Clear, FanRestorePending.Classify(2, MarkerStatus.Absent, MarkerStatus.Absent));
+        Assert.Equal(
+            RestoreSettlement.Unverified,
+            FanRestorePending.Classify(2, MarkerStatus.Absent, MarkerStatus.Absent, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.VerifyPending,
+            FanRestorePending.Classify(2, MarkerStatus.Present, MarkerStatus.Absent, unverifiedRetained: true));
+        Assert.Equal(
+            RestoreSettlement.Settled,
+            FanRestorePending.Classify(1, MarkerStatus.Absent, MarkerStatus.Present, unverifiedRetained: true));
+    }
+
+    [Fact]
+    public void ALaterFailureKeepsAMarkerlessUnverifiedRestore()
+    {
+        using TempDir dir = new();
+        string marker = Path.Combine(dir.Path, "fan-restore.pending");
+        FanRestorePending.NoteReportedStop(marker, 2);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+        FanRestorePending.NoteReportedStop(marker, 2);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.Mark(marker, 0, null);
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+        FanRestorePending.Settle(marker);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadSettled(marker));
+
+        File.Delete(Path.Combine(dir.Path, "fan-restore.settled"));
+        FanRestorePending.RetainUnverifiedIfMarkerless(marker);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+        FanRestorePending.NoteReportedStop(marker, 0);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.Mark(marker, 0, null);
+        FanRestorePending.RetainUnverifiedIfMarkerless(marker);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
     }
 
     [Fact]
