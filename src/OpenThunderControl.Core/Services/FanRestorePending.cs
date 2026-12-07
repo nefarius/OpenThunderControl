@@ -130,8 +130,21 @@ internal static class FanRestorePending
     {
         MarkerStatus pending = Read(markerPath).Status;
         MarkerStatus settled = ReadSettled(markerPath);
-        if (pending == MarkerStatus.Unknown || settled == MarkerStatus.Unknown)
+        if (pending == MarkerStatus.Unknown)
         {
+            return;
+        }
+
+        if (settled == MarkerStatus.Unknown)
+        {
+            // Exit 0 must not delete an unverified record while the confirmation file
+            // cannot be read. Exit 1 with no pending marker still has to persist that
+            // obligation, or the next readable stop has nothing left to refuse.
+            if (reportedExitCode == 1 && pending == MarkerStatus.Absent)
+            {
+                RetainUnverified(markerPath);
+            }
+
             return;
         }
 

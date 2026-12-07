@@ -197,6 +197,29 @@ public sealed class FanRestorePendingTests
     }
 
     [Fact]
+    public void ExitOneRetainsUnverifiedWhenTheConfirmationRecordIsUnreadable()
+    {
+        using TempDir dir = new();
+        string marker = Path.Combine(dir.Path, "fan-restore.pending");
+        Directory.CreateDirectory(Path.Combine(dir.Path, "fan-restore.settled"));
+
+        FanRestorePending.NoteReportedStop(marker, 2);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+        FanRestorePending.NoteReportedStop(marker, 0);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.Mark(marker, 0, null);
+        string unverified = Path.Combine(dir.Path, "fan-restore.unverified");
+        File.Delete(unverified);
+        FanRestorePending.NoteReportedStop(marker, 1);
+        Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.Read(marker).Status);
+    }
+
+    [Fact]
     public void ConfirmationFollowsPciIdentityWhenEnumerationOrderChanges()
     {
         PendingTarget captured = new(0, null, PciA);

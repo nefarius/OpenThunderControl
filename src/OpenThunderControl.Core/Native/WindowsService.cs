@@ -1168,10 +1168,15 @@ public static class WindowsServiceHost
                 ThunderMasterDetector.EnsureNotRunning(
                     allowFromStart || config.AllowThunderMaster,
                     forService: true);
+                bool sessionOpened = false;
                 FanControlRunner runner = new(
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
-                    onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId));
+                    onSessionStarted: session =>
+                    {
+                        sessionOpened = true;
+                        FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId);
+                    });
                 bool settled = false;
                 while (!s_cancel.IsCancellationRequested)
                 {
@@ -1193,13 +1198,19 @@ public static class WindowsServiceHost
                             throw;
                         }
 
-                        markerConfirmed = ClearConfirmedMarker(logger);
-                        settled = true;
+                        if (sessionOpened)
+                        {
+                            markerConfirmed = ClearConfirmedMarker(logger);
+                            settled = true;
+                        }
                     }
                     catch (OperationCanceledException)
                     {
-                        markerConfirmed = ClearConfirmedMarker(logger);
-                        settled = true;
+                        if (sessionOpened)
+                        {
+                            markerConfirmed = ClearConfirmedMarker(logger);
+                            settled = true;
+                        }
                     }
 
                     break;

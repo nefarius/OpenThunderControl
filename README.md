@@ -118,12 +118,10 @@ otc service uninstall
   Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. `otc auto` refuses while `ThPanel.exe` is running unless `--allow-thundermaster` is set. That option does not bypass the fan-writer lock, and recorded coolers still have to be automatic before the marker is removed. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
 
   ```bat
-  otc auto
-  del /f /q "%ProgramData%\OpenThunderControl\fan-restore.pending"
-  sc.exe config OpenThunderControl start= delayed-auto
+  otc auto && del /f /q "%ProgramData%\OpenThunderControl\fan-restore.pending" && sc.exe config OpenThunderControl start= delayed-auto
   ```
 
-  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after the marker file is gone. If the service's last exit code is still 1, or `fan-restore.unverified` is present, and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
+  `otc auto` puts the enumerated fans back into automatic control. Deleting the marker discards the unnamed capture, including a card that is not enumerated now. A restart before that delete can write a new marker for the active curve, and the delete removes that record too. The last command restores the delayed auto-start used by an install, and it runs only after that delete succeeds. If the service's last exit code is still 1, or `fan-restore.unverified` is present, and the marker is already gone, stop and uninstall still refuse until a later run exits 0.
 - If the service registration is already gone, uninstall still applies those rules. A readable marker whose recorded coolers are already automatic is confirmed, and uninstall continues.
 - A cooler id that matches no cooler fails startup before a marker is written. A startup failure that never opened a fan session can still be uninstalled when `fan-restore.unverified` is absent. Cancellation before that session does not clear a marker left by an earlier run, and it does not remove `fan-restore.unverified`. An unreadable confirmation record also keeps that refusal.
 
