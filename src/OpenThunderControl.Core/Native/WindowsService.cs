@@ -350,9 +350,49 @@ public static partial class WindowsServiceManager
         return false;
     }
 
+    private const string RecoveryGateName = @"Global\OpenThunderControl.RecoveryGate";
+
+    /// <summary>
+    /// Serializes holding and restoring the recovery policy across the worker, the release
+    /// helper, and later launches, so a stale helper cannot act on a newer hold's snapshot.
+    /// </summary>
+    private static T WithRecoveryGate<T>(Func<T> action)
+    {
+        using Mutex gate = new(false, RecoveryGateName);
+        bool held;
+        try
+        {
+            held = gate.WaitOne(TimeSpan.FromSeconds(10));
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous owner died; the gate is ours now.
+            held = true;
+        }
+
+        if (!held)
+        {
+            throw new NvApiException("Timed out waiting for the service recovery gate.");
+        }
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            gate.ReleaseMutex();
+        }
+    }
+
     internal static string? TryHoldFailureRecovery()
     {
         RequireWindows();
+        return WithRecoveryGate(HoldFailureRecoveryCore);
+    }
+
+    private static string? HoldFailureRecoveryCore()
+    {
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
@@ -365,9 +405,24 @@ public static partial class WindowsServiceManager
 
             string holdId = Guid.NewGuid().ToString("N");
             WriteFailureSnapshot(snapshot, holdId);
-            using CloseServiceHandleSafeHandle service = Open(manager, FailureRecoveryAccess(writingRestart: false), missingOk: false);
             try
             {
+                // An edit made while the snapshot was being saved would otherwise be overwritten
+                // by the suppression below and later "restored" to the older policy.
+                FailureActionSnapshot current = ReadFailureActions(query);
+                if (!FailureActionsEqual(snapshot, current))
+                {
+                    snapshot = current;
+                    if (!FailureActionsLaunchAgain(snapshot.Actions))
+                    {
+                        TryDeleteFailureSnapshot();
+                        return null;
+                    }
+
+                    WriteFailureSnapshot(snapshot, holdId);
+                }
+
+                using CloseServiceHandleSafeHandle service = Open(manager, FailureRecoveryAccess(writingRestart: false), missingOk: false);
                 WriteFailureActions(service, Suppressed(snapshot));
             }
             catch
@@ -395,6 +450,15 @@ public static partial class WindowsServiceManager
     }
 
     internal static void RestoreHeldFailureRecovery(string? expectedHoldId = null)
+    {
+        WithRecoveryGate(() =>
+        {
+            RestoreHeldFailureRecoveryCore(expectedHoldId);
+            return true;
+        });
+    }
+
+    private static void RestoreHeldFailureRecoveryCore(string? expectedHoldId)
     {
         string path = OtcPaths.FailureActionSnapshotPath;
         if (!File.Exists(path))
