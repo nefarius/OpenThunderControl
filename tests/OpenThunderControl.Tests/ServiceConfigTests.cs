@@ -20,6 +20,7 @@ public sealed class ServiceConfigTests
         Assert.False(config.FanStop);
         Assert.Equal(2, config.IntervalSeconds);
         Assert.Equal(60, config.StartupRetrySeconds);
+        Assert.False(config.AllowThunderMaster);
     }
 
     [Fact]
@@ -29,6 +30,35 @@ public sealed class ServiceConfigTests
         string json = JsonSerializer.Serialize(config, OtcJsonContext.Default.ServiceConfig);
         ServiceConfig restored = JsonSerializer.Deserialize(json, OtcJsonContext.Default.ServiceConfig)!;
         Assert.Equal(config, restored);
+    }
+
+    [Fact]
+    public void AllowThunderMasterRoundTripsAndDefaultsOffWhenOmitted()
+    {
+        ServiceConfig enabled = ServiceConfig.Default() with { AllowThunderMaster = true };
+        string json = JsonSerializer.Serialize(enabled, OtcJsonContext.Default.ServiceConfig);
+        Assert.Contains("\"allowThunderMaster\": true", json, StringComparison.Ordinal);
+        ServiceConfig restored = JsonSerializer.Deserialize(json, OtcJsonContext.Default.ServiceConfig)!;
+        Assert.Equal(enabled, restored);
+
+        const string omitted = """
+            {
+              "intervalSeconds": 2,
+              "fanStop": false,
+              "startupRetrySeconds": 60,
+              "curve": {
+                "minDuty": 35,
+                "maxDuty": 100,
+                "rampStartC": 45,
+                "rampEndC": 80,
+                "hysteresisC": 2,
+                "emergencyC": 83
+              }
+            }
+            """;
+        ServiceConfig config = JsonSerializer.Deserialize(omitted, OtcJsonContext.Default.ServiceConfig)!;
+        Assert.False(config.AllowThunderMaster);
+        Assert.Equal(35, config.Curve.MinDuty);
     }
 
     [Fact]

@@ -2,6 +2,7 @@
   "intervalSeconds": 2,
   "fanStop": false,
   "startupRetrySeconds": 60,
+  "allowThunderMaster": false,
   "curve": {
     "minDuty": 35,
     "maxDuty": 100,

@@ -8,17 +8,20 @@ public sealed class FanControlRunner
     private readonly Action<string>? _log;
     private readonly Func<TimeSpan, CancellationToken, bool>? _wait;
     private readonly Action<FanControlSession>? _onSessionStarted;
+    private readonly Action? _beforeSession;
 
     public FanControlRunner(
         Func<NvFanController> createController,
         Action<string>? log = null,
         Func<TimeSpan, CancellationToken, bool>? wait = null,
-        Action<FanControlSession>? onSessionStarted = null)
+        Action<FanControlSession>? onSessionStarted = null,
+        Action? beforeSession = null)
     {
         _createController = createController ?? throw new ArgumentNullException(nameof(createController));
         _log = log;
         _wait = wait;
         _onSessionStarted = onSessionStarted;
+        _beforeSession = beforeSession;
     }
 
     public void Run(ServiceConfig config, CancellationToken cancellationToken, bool restoreAutomatic = false)
@@ -28,6 +31,9 @@ public sealed class FanControlRunner
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // Runs before every startup attempt, including one that follows a retry delay.
+            // A refusal here is not an NVAPI retry.
+            _beforeSession?.Invoke();
             try
             {
                 using NvFanController controller = _createController();
@@ -42,7 +48,8 @@ public sealed class FanControlRunner
             {
                 throw;
             }
-            catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException)
+            catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException
+                && ex is not ThunderMasterRunningException)
             {
                 if (DateTimeOffset.UtcNow >= deadline)
                 {

@@ -42,6 +42,116 @@ internal static class FanRestorePending
         return workerExitCode;
     }
 
+    internal static uint PublishedStopCode(uint reportedExitCode, MarkerStatus unverifiedAfterStop)
+    {
+        if (reportedExitCode != 0 && unverifiedAfterStop != MarkerStatus.Absent)
+        {
+            return 1;
+        }
+
+        return reportedExitCode;
+    }
+
+    internal static bool RetireStaleUnverifiedOnCleanStop(uint win32ExitCode)
+    {
+        return RetireStaleUnverifiedOnCleanStop(MarkerPath, win32ExitCode);
+    }
+
+    internal static bool RetireStaleUnverifiedOnCleanStop(string markerPath, uint win32ExitCode)
+    {
+        if (win32ExitCode != 0
+            || Read(markerPath).Status != MarkerStatus.Absent
+            || ReadSettled(markerPath) != MarkerStatus.Absent
+            || ReadUnverified(markerPath) != MarkerStatus.Present)
+        {
+            return false;
+        }
+
+        Clear(UnverifiedPath(markerPath));
+        return true;
+    }
+
+    internal static bool PurgeKeepsMarkerlessUnverified(
+        bool registrationMissing,
+        MarkerStatus pending,
+        MarkerStatus unverified)
+    {
+        return registrationMissing
+            && pending == MarkerStatus.Absent
+            && unverified == MarkerStatus.Present;
+    }
+
+    internal static void DeleteDataDirectory(string directory, bool keepUnverifiedRecord)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        if (!keepUnverifiedRecord)
+        {
+            Directory.Delete(directory, recursive: true);
+            return;
+        }
+
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory).ToArray())
+        {
+            string name = Path.GetFileName(entry);
+            if (name.Equals("fan-restore.unverified", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("fan-restore.settled", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (Directory.Exists(entry))
+            {
+                Directory.Delete(entry, recursive: true);
+            }
+            else
+            {
+                File.Delete(entry);
+            }
+        }
+    }
+
+    internal static void RequireReadableMarkerlessRecords()
+    {
+        RequireReadableMarkerlessRecords(MarkerPath);
+    }
+
+    internal static void RequireReadableMarkerlessRecords(string markerPath)
+    {
+        if (Read(markerPath).Status != MarkerStatus.Absent)
+        {
+            throw new InvalidOperationException("A pending marker is not a markerless restore record.");
+        }
+
+        if (ReadUnverified(markerPath) == MarkerStatus.Unknown)
+        {
+            throw new IOException("The unverified-restore record could not be read.");
+        }
+
+        if (ReadSettled(markerPath) == MarkerStatus.Unknown)
+        {
+            throw new IOException("The confirmation record could not be read.");
+        }
+    }
+
+    internal static bool SessionlessStopConfirmsRestore(
+        MarkerStatus pendingBefore,
+        MarkerStatus unverified,
+        bool markerCleared)
+    {
+        if (!markerCleared || pendingBefore == MarkerStatus.Unknown)
+        {
+            return false;
+        }
+
+        // No fan session ran. An absent marker does not confirm an earlier unverified
+        // restore, and an unreadable unverified record is not proof the obligation is gone.
+        return pendingBefore == MarkerStatus.Present || unverified == MarkerStatus.Absent;
+    }
+
     public static bool NeedsConfirmation(uint win32ExitCode, bool pending)
     {
         return win32ExitCode == 1 || pending;
@@ -65,7 +175,11 @@ internal static class FanRestorePending
         return true;
     }
 
-    internal static RestoreSettlement Classify(uint win32ExitCode, MarkerStatus pending, MarkerStatus settled)
+    internal static RestoreSettlement Classify(
+        uint win32ExitCode,
+        MarkerStatus pending,
+        MarkerStatus settled,
+        bool unverifiedRetained = false)
     {
         if (pending == MarkerStatus.Unknown)
         {
@@ -73,7 +187,15 @@ internal static class FanRestorePending
         }
 
         bool isPending = pending == MarkerStatus.Present;
-        if (!NeedsConfirmation(win32ExitCode, isPending))
+        // A retained markerless obligation stays in force when the confirmation record is
+        // missing or unreadable, except a clean exit 0. An older worker reports 0 and
+        // removes the pending marker without deleting this file, so that exit retires it.
+        // A present confirmation record is the other exclusion.
+        bool retainedMarkerless = unverifiedRetained
+            && pending == MarkerStatus.Absent
+            && settled != MarkerStatus.Present
+            && !(win32ExitCode == 0 && settled == MarkerStatus.Absent);
+        if (!NeedsConfirmation(win32ExitCode, isPending) && !retainedMarkerless)
         {
             return RestoreSettlement.Clear;
         }
@@ -94,6 +216,75 @@ internal static class FanRestorePending
         }
 
         return RestoreSettlement.Unverified;
+    }
+
+    internal static void NoteReportedStop(uint reportedExitCode)
+    {
+        NoteReportedStop(MarkerPath, reportedExitCode);
+    }
+
+    internal static void NoteReportedStop(string markerPath, uint reportedExitCode)
+    {
+        MarkerStatus pending = Read(markerPath).Status;
+        MarkerStatus settled = ReadSettled(markerPath);
+        if (pending == MarkerStatus.Unknown)
+        {
+            return;
+        }
+
+        if (settled == MarkerStatus.Unknown)
+        {
+            // Exit 0 must not delete an unverified record while the confirmation file
+            // cannot be read. Exit 1 with no pending marker still has to persist that
+            // obligation, or the next readable stop has nothing left to refuse.
+            if (reportedExitCode == 1 && pending == MarkerStatus.Absent)
+            {
+                RetainUnverified(markerPath);
+            }
+
+            return;
+        }
+
+        if (Classify(reportedExitCode, pending, settled) == RestoreSettlement.Unverified)
+        {
+            RetainUnverified(markerPath);
+            return;
+        }
+
+        if (reportedExitCode == 0 || settled == MarkerStatus.Present)
+        {
+            Clear(UnverifiedPath(markerPath));
+        }
+    }
+
+    internal static void RetainUnverifiedIfMarkerless()
+    {
+        RetainUnverifiedIfMarkerless(MarkerPath);
+    }
+
+    internal static void RetainUnverifiedIfMarkerless(string markerPath)
+    {
+        if (Read(markerPath).Status != MarkerStatus.Absent || ReadSettled(markerPath) == MarkerStatus.Present)
+        {
+            return;
+        }
+
+        if (ReadUnverified(markerPath) == MarkerStatus.Present)
+        {
+            return;
+        }
+
+        RetainUnverified(markerPath);
+    }
+
+    internal static MarkerStatus ReadUnverified()
+    {
+        return ReadUnverified(MarkerPath);
+    }
+
+    internal static MarkerStatus ReadUnverified(string markerPath)
+    {
+        return ReadPresence(UnverifiedPath(markerPath));
     }
 
     public static MarkerRead Read()
@@ -329,6 +520,7 @@ internal static class FanRestorePending
     {
         WriteDurable(SettledPath(markerPath), "confirmed" + Environment.NewLine);
         Clear(markerPath);
+        Clear(UnverifiedPath(markerPath));
     }
 
     internal static MarkerStatus ReadSettled(string markerPath)
@@ -449,8 +641,30 @@ internal static class FanRestorePending
 
     private static string SettledPath(string markerPath)
     {
+        return SiblingPath(markerPath, "fan-restore.settled");
+    }
+
+    private static string UnverifiedPath(string markerPath)
+    {
+        return SiblingPath(markerPath, "fan-restore.unverified");
+    }
+
+    private static string SiblingPath(string markerPath, string fileName)
+    {
         string? directory = Path.GetDirectoryName(markerPath);
-        return Path.Combine(directory ?? string.Empty, "fan-restore.settled");
+        return Path.Combine(directory ?? string.Empty, fileName);
+    }
+
+    private static void RetainUnverified(string markerPath)
+    {
+        string path = UnverifiedPath(markerPath);
+        string? directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        WriteDurable(path, "unverified" + Environment.NewLine);
     }
 
     private static MarkerStatus ReadPresence(string path)

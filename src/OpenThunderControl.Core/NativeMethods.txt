@@ -2,6 +2,15 @@ LoadLibraryEx
 GetProcAddress
 FreeLibrary
 LOAD_LIBRARY_FLAGS
+CreateToolhelp32Snapshot
+Process32FirstW
+Process32NextW
+PROCESSENTRY32W
+CREATE_TOOLHELP_SNAPSHOT_FLAGS
+OpenProcess
+QueryFullProcessImageNameW
+PROCESS_ACCESS_RIGHTS
+PROCESS_NAME_FORMAT
 SetConsoleCtrlHandler
 PHANDLER_ROUTINE
 OpenSCManager
@@ -9,6 +18,7 @@ CreateService
 OpenService
 DeleteService
 ChangeServiceConfig2W
+QueryServiceConfig2W
 StartService
 ControlService
 QueryServiceStatusEx

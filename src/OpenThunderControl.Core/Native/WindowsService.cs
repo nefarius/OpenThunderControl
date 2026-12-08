@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -31,7 +33,12 @@ public static partial class WindowsServiceManager
     private const uint ServiceChangeConfig = 0x0002;
     private const uint ServiceNoChange = 0xFFFFFFFFu;
     private const int RecoveryQuietSeconds = 30;
+    private const string UnconfirmedAutomaticControl =
+        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry. If ThunderMaster is running, stop it before running 'otc auto', or run 'otc auto --allow-thundermaster'; the flag does not bypass the fan-writer lock.";
 
+    private const int ErrorInsufficientBuffer = 122;
+    private const int MaxFailureQueryBytes = 64 * 1024;
+    internal const int MaxFailureActions = 1024;
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorServiceExists = 1073;
     private const int ErrorAccessDenied = 5;
@@ -46,7 +53,7 @@ public static partial class WindowsServiceManager
         public int fFailureActionsOnNonCrashFailures;
     }
 
-    public static void Install(string? seedConfigPath, bool start, bool resetConfig)
+    public static void Install(string? seedConfigPath, bool start, bool resetConfig, bool allowThunderMaster = false)
     {
         RequireElevated();
         if (!string.IsNullOrWhiteSpace(seedConfigPath) && !File.Exists(seedConfigPath))
@@ -58,6 +65,13 @@ public static partial class WindowsServiceManager
         {
             throw new NvApiException(
                 "The OpenThunderControl config is not limited to SYSTEM and Administrators. Run 'otc service install --reset-config' or give SYSTEM and Administrators ownership and the only write access.");
+        }
+
+        if (start)
+        {
+            ThunderMasterDetector.EnsureNotRunning(
+                InstallAllowsThunderMaster(seedConfigPath, resetConfig, allowThunderMaster),
+                forService: true);
         }
 
         WithServiceControl(() =>
@@ -74,16 +88,15 @@ public static partial class WindowsServiceManager
                 {
                     Configure(service);
                     SeedConfig(seedConfigPath, resetConfig);
+                    if (start)
+                    {
+                        Start(service, allowThunderMaster);
+                    }
                 }
                 catch
                 {
                     TryDelete(service);
                     throw;
-                }
-
-                if (start)
-                {
-                    Start(service);
                 }
             }
         });
@@ -94,6 +107,8 @@ public static partial class WindowsServiceManager
         RequireElevated();
         WithServiceControl(() =>
         {
+            bool registrationMissing = false;
+            bool keepUnverified = false;
             unsafe
             {
                 using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
@@ -127,26 +142,67 @@ public static partial class WindowsServiceManager
                 }
                 else
                 {
-                    EnsurePendingRestoreSettled();
+                    registrationMissing = true;
+                    MarkerStatus pending = FanRestorePending.Read().Status;
+                    if (pending != MarkerStatus.Absent)
+                    {
+                        // A marker or an unreadable marker is still an observed obligation.
+                        // Exit code 1 keeps a missing registration from looking like success.
+                        EnsurePendingRestoreSettled(1);
+                    }
+                    else
+                    {
+                        // No worker exit code was observed. Continue uninstall and leave
+                        // fan-restore.unverified in place. Purge must not delete that file.
+                        try
+                        {
+                            FanRestorePending.RequireReadableMarkerlessRecords();
+                        }
+                        catch (IOException ex)
+                        {
+                            throw new NvApiException(
+                                ex.Message.Contains("confirmation", StringComparison.Ordinal)
+                                    ? "Fan restoration could not be verified because the confirmation record could not be read."
+                                    : "Fan restoration could not be verified because the unverified-restore record could not be read.");
+                        }
+
+                        keepUnverified = FanRestorePending.PurgeKeepsMarkerlessUnverified(
+                            registrationMissing,
+                            pending,
+                            FanRestorePending.ReadUnverified());
+                    }
                 }
             }
 
             RemoveInstalledBinary();
-            if (purge && Directory.Exists(OtcPaths.DataDirectory))
+            TryDeleteFailureSnapshot();
+            if (purge)
             {
-                Directory.Delete(OtcPaths.DataDirectory, recursive: true);
+                FanRestorePending.DeleteDataDirectory(OtcPaths.DataDirectory, keepUnverified);
             }
         });
     }
 
-    public static void Start()
+    public static void Start(bool allowThunderMaster = false)
     {
         RequireElevated();
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
-            using CloseServiceHandleSafeHandle service = Open(manager, ServiceStart, missingOk: false);
-            Start(service);
+            using CloseServiceHandleSafeHandle service = Open(
+                manager,
+                ServiceStart | ServiceQueryStatus,
+                missingOk: false);
+            SERVICE_STATUS_CURRENT_STATE state = ReadProcess(service).dwCurrentState;
+            if (state is SERVICE_STATUS_CURRENT_STATE.SERVICE_RUNNING
+                or SERVICE_STATUS_CURRENT_STATE.SERVICE_START_PENDING)
+            {
+                return;
+            }
+
+            bool allowed = allowThunderMaster || SavedConfigAllowsThunderMaster();
+            ThunderMasterDetector.EnsureNotRunning(allowed, forService: true);
+            Start(service, allowThunderMaster);
         }
     }
 
@@ -263,20 +319,7 @@ public static partial class WindowsServiceManager
             }
         }
 
-        SC_ACTION* actions = stackalloc SC_ACTION[3];
-        actions[0] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 5000 };
-        actions[1] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 15000 };
-        actions[2] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 30000 };
-        SERVICE_FAILURE_ACTIONSW failure = new()
-        {
-            dwResetPeriod = 24 * 60 * 60,
-            cActions = 3,
-            lpsaActions = actions
-        };
-        if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
-        {
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        }
+        WriteFailureActions(service, BuiltInRestartActions());
 
         ServiceFailureActionsFlag failureFlag = new() { fFailureActionsOnNonCrashFailures = 1 };
         if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag))
@@ -285,9 +328,623 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static unsafe void Start(CloseServiceHandleSafeHandle service)
+    internal readonly record struct FailureAction(uint Type, uint Delay);
+
+    internal sealed record FailureActionSnapshot(uint ResetPeriod, string? RebootMessage, string? Command, FailureAction[] Actions);
+
+    internal static uint FailureRecoveryAccess(bool writingRestart)
     {
-        if (!PInvoke.StartService(service, ReadOnlySpan<string>.Empty))
+        return writingRestart ? ServiceChangeConfig | ServiceStart : ServiceChangeConfig;
+    }
+
+    internal static bool FailureActionsLaunchAgain(ReadOnlySpan<FailureAction> actions)
+    {
+        foreach (FailureAction action in actions)
+        {
+            if (action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_RESTART)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private const string RecoveryGateName = @"Global\OpenThunderControl.RecoveryGate";
+
+    private static Mutex OpenRecoveryGate()
+    {
+        const MutexRights sharedRights = MutexRights.Synchronize | MutexRights.Modify;
+        MutexSecurity security = new();
+        foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+        {
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(principal, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        try
+        {
+            return MutexAcl.Create(false, RecoveryGateName, out _, security);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Create asks for full control; an existing gate may only grant the shared rights.
+            return MutexAcl.OpenExisting(RecoveryGateName, sharedRights);
+        }
+        catch (WaitHandleCannotBeOpenedException ex)
+        {
+            // Another kind of object owns the name. Report it as a recovery failure, not a crash.
+            throw new NvApiException("The service recovery gate name is held by a different kind of object.", ex);
+        }
+    }
+
+    /// <summary>
+    /// Serializes holding and restoring the recovery policy across the worker, the release
+    /// helper, and later launches, so a stale helper cannot act on a newer hold's snapshot.
+    /// </summary>
+    private static T WithRecoveryGate<T>(Func<T> action)
+    {
+        using Mutex gate = OpenRecoveryGate();
+        bool held;
+        try
+        {
+            held = gate.WaitOne(TimeSpan.FromSeconds(10));
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous owner died; the gate is ours now.
+            held = true;
+        }
+
+        if (!held)
+        {
+            throw new NvApiException("Timed out waiting for the service recovery gate.");
+        }
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            gate.ReleaseMutex();
+        }
+    }
+
+    internal static string? TryHoldFailureRecovery()
+    {
+        RequireWindows();
+        return WithRecoveryGate(HoldFailureRecoveryCore);
+    }
+
+    private static string? HoldFailureRecoveryCore()
+    {
+        unsafe
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle query = Open(manager, ServiceQueryConfig, missingOk: false);
+            FailureActionSnapshot snapshot = ReadFailureActions(query);
+            if (!FailureActionsLaunchAgain(snapshot.Actions))
+            {
+                return null;
+            }
+
+            string holdId = Guid.NewGuid().ToString("N");
+            WriteFailureSnapshot(snapshot, holdId);
+            try
+            {
+                // An edit made while the snapshot was being saved would otherwise be overwritten
+                // by the suppression below and later "restored" to the older policy.
+                FailureActionSnapshot current = ReadFailureActions(query);
+                if (!FailureActionsEqual(snapshot, current))
+                {
+                    snapshot = current;
+                    if (!FailureActionsLaunchAgain(snapshot.Actions))
+                    {
+                        TryDeleteFailureSnapshot();
+                        return null;
+                    }
+
+                    WriteFailureSnapshot(snapshot, holdId);
+                }
+
+                using CloseServiceHandleSafeHandle service = Open(manager, FailureRecoveryAccess(writingRestart: false), missingOk: false);
+                WriteFailureActions(service, Suppressed(snapshot));
+            }
+            catch
+            {
+                TryDeleteFailureSnapshot();
+                throw;
+            }
+
+            return holdId;
+        }
+    }
+
+    internal static void RestoreFailureRecovery(FailureActionSnapshot snapshot)
+    {
+        RequireWindows();
+        unsafe
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(
+                manager,
+                FailureRecoveryAccess(writingRestart: true),
+                missingOk: false);
+            WriteFailureActions(service, snapshot);
+        }
+    }
+
+    internal static void RestoreHeldFailureRecovery(string? expectedHoldId = null)
+    {
+        WithRecoveryGate(() =>
+        {
+            RestoreHeldFailureRecoveryCore(expectedHoldId);
+            return true;
+        });
+    }
+
+    private static void RestoreHeldFailureRecoveryCore(string? expectedHoldId)
+    {
+        string path = OtcPaths.FailureActionSnapshotPath;
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        if (AllowsUntrustedWrite(path, directory: false)
+            || AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true))
+        {
+            throw new NvApiException(
+                "The saved service recovery actions are not limited to SYSTEM and Administrators.");
+        }
+
+        string text = File.ReadAllText(path);
+        if (expectedHoldId is not null && !string.Equals(ParseHoldId(text), expectedHoldId, StringComparison.Ordinal))
+        {
+            // A newer refusal replaced this hold. Its own release process applies it after that stop.
+            return;
+        }
+
+        FailureActionSnapshot snapshot = ParseFailureActions(text);
+        if (!HeldRecoveryStillMatches(snapshot, ReadCurrentFailureActions()))
+        {
+            TryDeleteFailureSnapshot();
+            return;
+        }
+
+        RestoreFailureRecovery(snapshot);
+        TryDeleteFailureSnapshot();
+    }
+
+    internal static bool HeldRecoveryStillMatches(FailureActionSnapshot saved, FailureActionSnapshot live)
+    {
+        return FailureActionsEqual(Suppressed(saved), live);
+    }
+
+    public static void ReleaseHeldFailureRecovery(string? holdId)
+    {
+        RequireWindows();
+        RollingFileLogger logger = new(OtcPaths.LogPath);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(30);
+        try
+        {
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                // A null state is a failed status query: retry until the deadline. A missing
+                // registration will not come back, so stop and release the installed image.
+                string? state = TryReadStateName();
+                if (state == MissingState)
+                {
+                    LogRelease(logger, "The held recovery actions were not restored because the service is no longer registered.");
+                    return;
+                }
+
+                if (state == "stopped")
+                {
+                    RestoreHeldFailureRecovery(holdId);
+                    return;
+                }
+
+                Thread.Sleep(200);
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException or FormatException)
+        {
+            LogRelease(logger, $"The held recovery actions could not be restored ({ex.Message}).");
+            throw;
+        }
+
+        LogRelease(logger, "The held recovery actions were not restored because the service did not report stopped within 30 seconds.");
+    }
+
+    private static void LogRelease(RollingFileLogger logger, string message)
+    {
+        try
+        {
+            logger.Write(message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    internal static void StartRecoveryRelease(string holdId)
+    {
+        string? executable = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(executable))
+        {
+            throw new InvalidOperationException("The service executable path is not available.");
+        }
+
+        ProcessStartInfo start = new()
+        {
+            FileName = executable,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        start.ArgumentList.Add("service");
+        start.ArgumentList.Add("release-recovery");
+        start.ArgumentList.Add("--hold");
+        start.ArgumentList.Add(holdId);
+        using Process process = Process.Start(start)
+            ?? throw new Win32Exception(Marshal.GetLastPInvokeError());
+    }
+
+    internal static string? ParseHoldId(string text)
+    {
+        string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Length < 5
+            || !int.TryParse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+            || count is < 0 or > MaxFailureActions
+            || lines.Length <= 5 + count)
+        {
+            return null;
+        }
+
+        string id = lines[5 + count].Trim();
+        return id.Length == 0 ? null : id;
+    }
+
+    internal static string FormatFailureActions(FailureActionSnapshot snapshot, string? holdId = null)
+    {
+        if (snapshot.Actions.Length > MaxFailureActions)
+        {
+            throw new InvalidOperationException(
+                $"A service recovery policy cannot contain more than {MaxFailureActions} actions.");
+        }
+
+        StringBuilder text = new();
+        text.Append("1\n");
+        text.Append(snapshot.ResetPeriod.ToString(CultureInfo.InvariantCulture));
+        text.Append('\n');
+        text.Append(EncodeFailureText(snapshot.RebootMessage));
+        text.Append('\n');
+        text.Append(EncodeFailureText(snapshot.Command));
+        text.Append('\n');
+        text.Append(snapshot.Actions.Length.ToString(CultureInfo.InvariantCulture));
+        text.Append('\n');
+        foreach (FailureAction action in snapshot.Actions)
+        {
+            if (action.Type > 3)
+            {
+                throw new InvalidOperationException("A service recovery action type is not recognized.");
+            }
+
+            text.Append(action.Type.ToString(CultureInfo.InvariantCulture));
+            text.Append(' ');
+            text.Append(action.Delay.ToString(CultureInfo.InvariantCulture));
+            text.Append('\n');
+        }
+
+        if (holdId is not null)
+        {
+            text.Append(holdId);
+            text.Append('\n');
+        }
+
+        return text.ToString();
+    }
+
+    internal static FailureActionSnapshot ParseFailureActions(string text)
+    {
+        string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Length < 5 || lines[0] != "1")
+        {
+            throw new FormatException("The saved service recovery actions are not readable.");
+        }
+
+        if (!uint.TryParse(lines[1], NumberStyles.None, CultureInfo.InvariantCulture, out uint resetPeriod)
+            || !int.TryParse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+            || count is < 0 or > MaxFailureActions
+            || lines.Length < 5 + count)
+        {
+            throw new FormatException("The saved service recovery actions are not readable.");
+        }
+
+        FailureAction[] actions = new FailureAction[count];
+        for (int i = 0; i < count; i++)
+        {
+            string[] parts = lines[5 + i].Split(' ', 2);
+            if (parts.Length != 2
+                || !uint.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out uint type)
+                || type > 3
+                || !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out uint delay))
+            {
+                throw new FormatException("The saved service recovery actions are not readable.");
+            }
+
+            actions[i] = new FailureAction(type, delay);
+        }
+
+        return new FailureActionSnapshot(resetPeriod, DecodeFailureText(lines[2]), DecodeFailureText(lines[3]), actions);
+    }
+
+    private static void WriteFailureSnapshot(FailureActionSnapshot snapshot, string holdId)
+    {
+        Directory.CreateDirectory(OtcPaths.DataDirectory);
+        GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
+        string path = OtcPaths.FailureActionSnapshotPath;
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, FormatFailureActions(snapshot, holdId), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        GrantAdministratorsAndSystem(temporary, directory: false);
+        File.Move(temporary, path, overwrite: true);
+        GrantAdministratorsAndSystem(path, directory: false);
+    }
+
+    internal static void TryDeleteFailureSnapshot()
+    {
+        try
+        {
+            File.Delete(OtcPaths.FailureActionSnapshotPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string EncodeFailureText(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return "-";
+        }
+
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+    }
+
+    private static string? DecodeFailureText(string value)
+    {
+        if (value == "-")
+        {
+            return null;
+        }
+
+        try
+        {
+            return Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+        catch (FormatException ex)
+        {
+            throw new FormatException("The saved service recovery actions are not readable.", ex);
+        }
+    }
+
+    private static FailureActionSnapshot Suppressed(FailureActionSnapshot snapshot)
+    {
+        FailureAction[] actions = new FailureAction[snapshot.Actions.Length];
+        for (int i = 0; i < actions.Length; i++)
+        {
+            // Only restarts are held. An operator's run-command or reboot action stays as configured.
+            FailureAction action = snapshot.Actions[i];
+            actions[i] = action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_RESTART
+                ? new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_NONE, 0)
+                : action;
+        }
+
+        // A null string pointer tells the SCM to leave the stored string unchanged, so the
+        // suppressed policy keeps the command and reboot message it already has.
+        return snapshot with { Actions = actions };
+    }
+
+    private static FailureActionSnapshot ReadCurrentFailureActions()
+    {
+        unsafe
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryConfig, missingOk: false);
+            return ReadFailureActions(service);
+        }
+    }
+
+    private static bool FailureActionsEqual(FailureActionSnapshot left, FailureActionSnapshot right)
+    {
+        if (left.ResetPeriod != right.ResetPeriod
+            || !string.Equals(left.RebootMessage ?? "", right.RebootMessage ?? "", StringComparison.Ordinal)
+            || !string.Equals(left.Command ?? "", right.Command ?? "", StringComparison.Ordinal)
+            || left.Actions.Length != right.Actions.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Actions.Length; i++)
+        {
+            if (left.Actions[i] != right.Actions[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static unsafe FailureActionSnapshot ReadFailureActions(CloseServiceHandleSafeHandle service)
+    {
+        if (!QueryFailureActionSize(service, out uint needed)
+            && Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        if (needed < (uint)sizeof(SERVICE_FAILURE_ACTIONSW) || needed > MaxFailureQueryBytes)
+        {
+            throw new Win32Exception(ErrorInsufficientBuffer);
+        }
+
+        byte[] buffer = new byte[needed];
+        // The returned structure holds pointers into this buffer, so the buffer stays
+        // pinned from the query through decoding.
+        fixed (byte* data = buffer)
+        {
+            if (!PInvoke.QueryServiceConfig2W(
+                    service,
+                    SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS,
+                    data,
+                    needed,
+                    out _))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+
+            SERVICE_FAILURE_ACTIONSW* failure = (SERVICE_FAILURE_ACTIONSW*)data;
+            byte* end = data + needed;
+            if (failure->cActions > MaxFailureActions)
+            {
+                throw new Win32Exception(ErrorInsufficientBuffer);
+            }
+
+            FailureAction[] actions = new FailureAction[failure->cActions];
+            if (failure->cActions > 0)
+            {
+                if (failure->lpsaActions is null)
+                {
+                    throw new Win32Exception(ErrorInsufficientBuffer);
+                }
+
+                byte* actionBytes = (byte*)failure->lpsaActions;
+                ulong actionSize = (ulong)failure->cActions * (ulong)sizeof(SC_ACTION);
+                if (actionBytes < data || actionBytes > end || actionSize > (ulong)(end - actionBytes))
+                {
+                    throw new Win32Exception(ErrorInsufficientBuffer);
+                }
+
+                for (uint i = 0; i < failure->cActions; i++)
+                {
+                    SC_ACTION action = failure->lpsaActions[i];
+                    actions[i] = new FailureAction((uint)action.Type, action.Delay);
+                }
+            }
+
+            return new FailureActionSnapshot(
+                failure->dwResetPeriod,
+                ReadBufferString(data, end, failure->lpRebootMsg),
+                ReadBufferString(data, end, failure->lpCommand),
+                actions);
+        }
+    }
+
+    private static unsafe bool QueryFailureActionSize(CloseServiceHandleSafeHandle service, out uint needed)
+    {
+        return PInvoke.QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS,
+            null,
+            0,
+            out needed);
+    }
+
+    private static unsafe string? ReadBufferString(byte* start, byte* end, PWSTR value)
+    {
+        if (value.Value is null)
+        {
+            return null;
+        }
+
+        byte* pointer = (byte*)value.Value;
+        if (pointer < start || pointer > end - sizeof(char))
+        {
+            throw new Win32Exception(ErrorInsufficientBuffer);
+        }
+
+        char* text = (char*)pointer;
+        int maxChars = (int)((end - pointer) / sizeof(char));
+        int chars = 0;
+        while (chars < maxChars && text[chars] != '\0')
+        {
+            chars++;
+        }
+
+        if (chars == maxChars)
+        {
+            throw new Win32Exception(ErrorInsufficientBuffer);
+        }
+
+        return chars == 0 ? null : new string(text, 0, chars);
+    }
+
+    private static FailureActionSnapshot BuiltInRestartActions()
+    {
+        return new FailureActionSnapshot(
+            24 * 60 * 60,
+            null,
+            null,
+            [
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 5000),
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 15000),
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 30000)
+            ]);
+    }
+
+    private static unsafe void WriteFailureActions(CloseServiceHandleSafeHandle service, FailureActionSnapshot snapshot)
+    {
+        int count = snapshot.Actions.Length;
+        SC_ACTION[] actions = new SC_ACTION[count == 0 ? 1 : count];
+        for (int i = 0; i < count; i++)
+        {
+            actions[i] = new SC_ACTION
+            {
+                Type = (SC_ACTION_TYPE)snapshot.Actions[i].Type,
+                Delay = snapshot.Actions[i].Delay
+            };
+        }
+
+        bool needsShutdown = false;
+        foreach (FailureAction action in snapshot.Actions)
+        {
+            needsShutdown |= action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_REBOOT;
+        }
+
+        // Writing a reboot action requires SeShutdownPrivilege. Enable it for the write and put
+        // the token back as it was.
+        using PrivilegeScope shutdown = needsShutdown ? PrivilegeScope.Enable("SeShutdownPrivilege") : default;
+        fixed (SC_ACTION* actionPointer = actions)
+        fixed (char* reboot = snapshot.RebootMessage)
+        fixed (char* command = snapshot.Command)
+        {
+            SERVICE_FAILURE_ACTIONSW failure = new()
+            {
+                dwResetPeriod = snapshot.ResetPeriod,
+                lpRebootMsg = reboot is null ? default : new PWSTR(reboot),
+                lpCommand = command is null ? default : new PWSTR(command),
+                cActions = (uint)count,
+                lpsaActions = count == 0 ? null : actionPointer
+            };
+            if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+        }
+    }
+
+    private static unsafe void Start(CloseServiceHandleSafeHandle service, bool allowThunderMaster)
+    {
+        ReadOnlySpan<string> arguments = allowThunderMaster
+            ? [ServiceName, ThunderMasterDetector.AllowOption]
+            : ReadOnlySpan<string>.Empty;
+        CaptureMarkerlessExitObligation();
+        if (!PInvoke.StartService(service, arguments))
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == 1056)
@@ -332,6 +989,91 @@ public static partial class WindowsServiceManager
         public uint LuidLow;
         public int LuidHigh;
         public uint Attributes;
+    }
+
+    private readonly struct PrivilegeScope : IDisposable
+    {
+        private const uint TokenAdjustPrivileges = 0x20;
+        private const uint TokenQuery = 0x8;
+        private const uint PrivilegeEnabled = 0x2;
+        private const int ErrorNotAllAssigned = 1300;
+        private readonly nint token;
+        private readonly TokenPrivileges previous;
+        private readonly bool changed;
+
+        private PrivilegeScope(nint token, TokenPrivileges previous, bool changed)
+        {
+            this.token = token;
+            this.previous = previous;
+            this.changed = changed;
+        }
+
+        public static PrivilegeScope Enable(string name)
+        {
+            if (OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out nint token) == 0)
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+
+            try
+            {
+                if (LookupPrivilegeValue(null, name, out long luid) == 0)
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
+                }
+
+                TokenPrivileges request = new()
+                {
+                    PrivilegeCount = 1,
+                    LuidLow = unchecked((uint)luid),
+                    LuidHigh = (int)(luid >> 32),
+                    Attributes = PrivilegeEnabled
+                };
+                TokenPrivileges before = default;
+                nint size = Marshal.AllocHGlobal(sizeof(uint));
+                nint beforeBuffer = Marshal.AllocHGlobal(Marshal.SizeOf<TokenPrivileges>());
+                try
+                {
+                    int ok = AdjustTokenPrivileges(token, 0, ref request, (uint)Marshal.SizeOf<TokenPrivileges>(), beforeBuffer, size);
+                    int error = Marshal.GetLastPInvokeError();
+                    if (ok == 0 || error == ErrorNotAllAssigned)
+                    {
+                        throw new Win32Exception(error == 0 ? ErrorNotAllAssigned : error);
+                    }
+
+                    before = Marshal.PtrToStructure<TokenPrivileges>(beforeBuffer);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(size);
+                    Marshal.FreeHGlobal(beforeBuffer);
+                }
+
+                // A zero count means the privilege was already enabled and nothing changed.
+                return new PrivilegeScope(token, before, before.PrivilegeCount != 0);
+            }
+            catch
+            {
+                _ = CloseHandle(token);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (token == 0)
+            {
+                return;
+            }
+
+            if (changed)
+            {
+                TokenPrivileges restore = previous;
+                _ = AdjustTokenPrivileges(token, 0, ref restore, 0, 0, 0);
+            }
+
+            _ = CloseHandle(token);
+        }
     }
 
     private static void EnableOwnershipPrivileges()
@@ -451,6 +1193,30 @@ public static partial class WindowsServiceManager
 
         throw new NvApiException("Timed out waiting for the OpenThunderControl service to stop.");
     }
+
+    private static string? TryReadStateName()
+    {
+        try
+        {
+            unsafe
+            {
+                using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+                using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryStatus, missingOk: true);
+                if (service.IsInvalid)
+                {
+                    return MissingState;
+                }
+
+                return ReadState(service);
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException)
+        {
+            return null;
+        }
+    }
+
+    private const string MissingState = "missing";
 
     private static unsafe string ReadState(CloseServiceHandleSafeHandle service)
     {
@@ -635,17 +1401,53 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
+    internal static void CaptureMarkerlessExitObligation()
+    {
+        if (TryReadServiceWin32ExitCode() == 1)
+        {
+            FanRestorePending.RetainUnverifiedIfMarkerless();
+        }
+    }
+
+    private static uint? TryReadServiceWin32ExitCode()
+    {
+        try
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryStatus, missingOk: true);
+            if (service.IsInvalid)
+            {
+                return null;
+            }
+
+            return ReadProcess(service).dwWin32ExitCode;
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException)
+        {
+            return null;
+        }
+    }
+
+    private static void EnsurePendingRestoreSettled(uint win32ExitCode)
     {
         MarkerRead marker = FanRestorePending.Read();
+        MarkerStatus retained = FanRestorePending.ReadUnverified();
+        if (retained == MarkerStatus.Unknown && marker.Status != MarkerStatus.Present)
+        {
+            throw new NvApiException(
+                "Fan restoration could not be verified because the unverified-restore record could not be read.");
+        }
+
         RestoreSettlement settlement = FanRestorePending.Classify(
             win32ExitCode,
             marker.Status,
-            FanRestorePending.ReadSettled());
+            FanRestorePending.ReadSettled(),
+            unverifiedRetained: retained == MarkerStatus.Present);
         switch (settlement)
         {
             case RestoreSettlement.Clear:
             case RestoreSettlement.Settled:
+                FanRestorePending.RetireStaleUnverifiedOnCleanStop(win32ExitCode);
                 return;
             case RestoreSettlement.UnreadablePending:
                 throw new NvApiException(
@@ -654,8 +1456,7 @@ public static partial class WindowsServiceManager
                 throw new NvApiException(
                     "Fan restoration could not be verified because the confirmation record could not be read.");
             case RestoreSettlement.Unverified:
-                throw new NvApiException(
-                    "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                throw new NvApiException(UnconfirmedAutomaticControl);
             case RestoreSettlement.VerifyPending:
                 if (!FanRestorePending.NamesEveryGpu(marker.Targets))
                 {
@@ -665,8 +1466,7 @@ public static partial class WindowsServiceManager
 
                 if (!AutomaticControlIsConfirmed(marker.Targets))
                 {
-                    throw new NvApiException(
-                        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry.");
+                    throw new NvApiException(UnconfirmedAutomaticControl);
                 }
 
                 FanRestorePending.Settle();
@@ -784,6 +1584,36 @@ public static partial class WindowsServiceManager
         }
     }
 
+    private static bool SavedConfigAllowsThunderMaster()
+    {
+        if (!File.Exists(OtcPaths.ConfigPath))
+        {
+            return false;
+        }
+
+        return ServiceConfig.Load(OtcPaths.ConfigPath, () => RequireTrustedConfig()).AllowThunderMaster;
+    }
+
+    private static bool InstallAllowsThunderMaster(string? seedConfigPath, bool resetConfig, bool allowThunderMaster)
+    {
+        if (allowThunderMaster)
+        {
+            return true;
+        }
+
+        if (File.Exists(OtcPaths.ConfigPath) && !resetConfig)
+        {
+            return ServiceConfig.Load(OtcPaths.ConfigPath).AllowThunderMaster;
+        }
+
+        if (!string.IsNullOrWhiteSpace(seedConfigPath))
+        {
+            return ServiceConfig.Load(seedConfigPath).AllowThunderMaster;
+        }
+
+        return false;
+    }
+
     private static string SeedConfig(string? seedConfigPath, bool resetConfig)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
@@ -795,6 +1625,7 @@ public static partial class WindowsServiceManager
 
         if (!File.Exists(OtcPaths.ConfigPath) || resetConfig)
         {
+            ServiceConfig loaded;
             if (!string.IsNullOrWhiteSpace(seedConfigPath))
             {
                 if (!File.Exists(seedConfigPath))
@@ -802,13 +1633,16 @@ public static partial class WindowsServiceManager
                     throw new FileNotFoundException($"Service config '{seedConfigPath}' was not found.", seedConfigPath);
                 }
 
-                ServiceConfig loaded = ServiceConfig.Load(seedConfigPath);
-                ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
+                loaded = ServiceConfig.Load(seedConfigPath);
             }
             else
             {
-                ServiceConfig.Save(OtcPaths.ConfigPath, ServiceConfig.Default());
+                loaded = ServiceConfig.Default();
             }
+
+            // --allow-thundermaster is a one-shot start argument. It is not copied into the
+            // saved config, including a fresh file written by --no-start.
+            ServiceConfig.Save(OtcPaths.ConfigPath, loaded);
         }
 
         if (File.Exists(OtcPaths.ConfigPath))
@@ -1026,12 +1860,13 @@ public static class WindowsServiceHost
 
     private static readonly object StatusLock = new();
     private static string? s_configPath;
+    private static bool s_allowThunderMaster;
     private static CancellationTokenSource? s_cancel;
     private static SERVICE_STATUS_HANDLE s_statusHandle;
     private static uint s_state = Stopped;
     private static uint s_checkpoint;
 
-    public static void Run(string? configPath)
+    public static void Run(string? configPath, bool allowThunderMaster = false)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -1039,6 +1874,7 @@ public static class WindowsServiceHost
         }
 
         s_configPath = string.IsNullOrWhiteSpace(configPath) ? OtcPaths.ConfigPath : configPath;
+        s_allowThunderMaster = allowThunderMaster;
         unsafe
         {
             fixed (char* name = WindowsServiceManager.ServiceName)
@@ -1060,18 +1896,36 @@ public static class WindowsServiceHost
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe void ServiceMain(uint argc, PWSTR* argv)
     {
-        _ = argc;
-        _ = argv;
+        bool allowFromStart = s_allowThunderMaster || AllowsThunderMasterArgument(argc, argv);
         s_statusHandle = PInvoke.RegisterServiceCtrlHandlerEx(WindowsServiceManager.ServiceName, &HandlerEx, null);
         if (s_statusHandle == default)
         {
             return;
         }
 
+        // The previous Win32 exit code is still the stopped service's code until the first status update.
+        try
+        {
+            WindowsServiceManager.CaptureMarkerlessExitObligation();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        try
+        {
+            WindowsServiceManager.RestoreHeldFailureRecovery();
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException or FormatException)
+        {
+            LogServiceFailure(ex);
+        }
+
         SetState(StartPending, 0, 3000);
         s_cancel = new CancellationTokenSource();
         uint exitCode = 0;
         bool markerConfirmed = true;
+        bool admissionRefused = false;
         Thread worker = new(() =>
         {
             try
@@ -1082,10 +1936,18 @@ public static class WindowsServiceHost
                     configPath,
                     () => WindowsServiceManager.RequireTrustedConfig(configPath));
                 RollingFileLogger logger = new(OtcPaths.LogPath);
+                bool allowThunderMaster = allowFromStart || config.AllowThunderMaster;
+                ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true);
+                bool sessionOpened = false;
                 FanControlRunner runner = new(
                     () => new NvFanController(),
                     message => LogBestEffort(logger, message),
-                    onSessionStarted: session => FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId));
+                    onSessionStarted: session =>
+                    {
+                        sessionOpened = true;
+                        FanRestorePending.MarkCaptured(session.CapturedGpus, config.CoolerId);
+                    },
+                    beforeSession: () => ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true));
                 bool settled = false;
                 while (!s_cancel.IsCancellationRequested)
                 {
@@ -1100,6 +1962,8 @@ public static class WindowsServiceHost
                     {
                         try
                         {
+                            // ThunderMaster can start while this worker waits for the fan-writer lock.
+                            ThunderMasterDetector.EnsureNotRunning(allowThunderMaster, forService: true);
                             runner.Run(config, s_cancel.Token, restoreAutomatic: true);
                         }
                         catch (FanRestoreException)
@@ -1107,13 +1971,19 @@ public static class WindowsServiceHost
                             throw;
                         }
 
-                        markerConfirmed = ClearConfirmedMarker(logger);
-                        settled = true;
+                        if (sessionOpened)
+                        {
+                            markerConfirmed = ClearConfirmedMarker(logger);
+                            settled = true;
+                        }
                     }
                     catch (OperationCanceledException)
                     {
-                        markerConfirmed = ClearConfirmedMarker(logger);
-                        settled = true;
+                        if (sessionOpened)
+                        {
+                            markerConfirmed = ClearConfirmedMarker(logger);
+                            settled = true;
+                        }
                     }
 
                     break;
@@ -1121,16 +1991,22 @@ public static class WindowsServiceHost
 
                 if (!settled)
                 {
-                    markerConfirmed = ClearConfirmedMarker(logger);
+                    markerConfirmed = ConfirmSessionlessStop(logger);
                 }
             }
             catch (OperationCanceledException)
             {
-                markerConfirmed = ClearConfirmedMarker(new RollingFileLogger(OtcPaths.LogPath));
+                markerConfirmed = ConfirmSessionlessStop(new RollingFileLogger(OtcPaths.LogPath));
             }
             catch (FanRestoreException ex)
             {
                 exitCode = 1;
+                LogServiceFailure(ex);
+            }
+            catch (Exception ex) when (ThunderMasterDetector.IsAdmissionRefusal(ex))
+            {
+                exitCode = 2;
+                admissionRefused = true;
                 LogServiceFailure(ex);
             }
             catch (Exception ex)
@@ -1148,7 +2024,63 @@ public static class WindowsServiceHost
         worker.Join();
         s_cancel.Dispose();
         s_cancel = null;
-        SetState(Stopped, 0, 0, FanRestorePending.StopExitCode(exitCode, markerConfirmed));
+        uint reported = FanRestorePending.StopExitCode(exitCode, markerConfirmed);
+        try
+        {
+            FanRestorePending.NoteReportedStop(reported);
+            reported = FanRestorePending.PublishedStopCode(reported, FanRestorePending.ReadUnverified());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        string? heldRecovery = null;
+        if (admissionRefused)
+        {
+            // The nonzero code stays, so a later stop still sees the restore obligation.
+            // The saved actions are written back by a separate process after this stop is published.
+            try
+            {
+                heldRecovery = WindowsServiceManager.TryHoldFailureRecovery();
+            }
+            catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException)
+            {
+                LogServiceFailure(ex);
+            }
+        }
+
+        if (heldRecovery is not null)
+        {
+            try
+            {
+                WindowsServiceManager.StartRecoveryRelease(heldRecovery);
+            }
+            catch (Exception ex)
+            {
+                LogServiceFailure(ex);
+            }
+        }
+
+        SetState(Stopped, 0, 0, reported);
+    }
+
+    private static unsafe bool AllowsThunderMasterArgument(uint argc, PWSTR* argv)
+    {
+        if (argv is null)
+        {
+            return false;
+        }
+
+        for (uint i = 0; i < argc; i++)
+        {
+            string? argument = argv[i].ToString();
+            if (string.Equals(argument, ThunderMasterDetector.AllowOption, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -1185,6 +2117,14 @@ public static class WindowsServiceHost
             s_checkpoint = state is StartPending or StopPending ? s_checkpoint + 1 : 0;
             PublishStatus(s_state, accepted, s_checkpoint, waitHint, exitCode);
         }
+    }
+
+    private static bool ConfirmSessionlessStop(RollingFileLogger logger)
+    {
+        MarkerStatus pendingBefore = FanRestorePending.Read().Status;
+        MarkerStatus unverified = FanRestorePending.ReadUnverified();
+        bool cleared = ClearConfirmedMarker(logger);
+        return FanRestorePending.SessionlessStopConfirmsRestore(pendingBefore, unverified, cleared);
     }
 
     private static bool ClearConfirmedMarker(RollingFileLogger logger)

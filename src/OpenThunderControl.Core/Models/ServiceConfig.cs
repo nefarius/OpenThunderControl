@@ -16,6 +16,8 @@ public sealed record ServiceConfig
 
     public int StartupRetrySeconds { get; init; } = 60;
 
+    public bool AllowThunderMaster { get; init; }
+
     public CurveConfig Curve { get; init; } = CurveConfig.Floor(35, 45, 80, 100, 2, 83);
 
     public static ServiceConfig Default() => new();

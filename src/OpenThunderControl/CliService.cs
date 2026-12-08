@@ -30,6 +30,18 @@ internal static class CliService
             return 64;
         }
 
+        if (flags.HoldId is not null && command != "release-recovery")
+        {
+            Console.Error.WriteLine("Unrecognized argument '--hold'.");
+            return 64;
+        }
+
+        if (flags.AllowThunderMaster && command is "status" or "stop" or "uninstall")
+        {
+            Console.Error.WriteLine($"Unrecognized argument '{ThunderMasterDetector.AllowOption}'.");
+            return 64;
+        }
+
         if (!OperatingSystem.IsWindowsVersionAtLeast(5, 1, 2600))
         {
             Console.Error.WriteLine("The OpenThunderControl Windows service requires Windows.");
@@ -44,12 +56,17 @@ internal static class CliService
     {
         return command switch
         {
-            "install" => Invoke(() => WindowsServiceManager.Install(flags.ConfigPath, start: !flags.NoStart, resetConfig: flags.ResetConfig)),
+            "install" => Invoke(() => WindowsServiceManager.Install(
+                flags.ConfigPath,
+                start: !flags.NoStart,
+                resetConfig: flags.ResetConfig,
+                allowThunderMaster: flags.AllowThunderMaster)),
             "uninstall" => Invoke(() => WindowsServiceManager.Uninstall(flags.Purge)),
-            "start" => Invoke(WindowsServiceManager.Start),
+            "start" => Invoke(() => WindowsServiceManager.Start(flags.AllowThunderMaster)),
             "stop" => Invoke(WindowsServiceManager.Stop),
             "status" => Status(flags.Json),
-            "run" => RunService(flags.ConfigPath),
+            "run" => RunService(flags.ConfigPath, flags.AllowThunderMaster),
+            "release-recovery" => Invoke(() => WindowsServiceManager.ReleaseHeldFailureRecovery(flags.HoldId)),
             _ => Unknown(command)
         };
     }
@@ -59,7 +76,7 @@ internal static class CliService
         ServiceFlags flags = Parse(args);
         if (flags.Help)
         {
-            Console.WriteLine("Usage: otc run [--config <path.json>]");
+            Console.WriteLine($"Usage: otc run [--config <path.json>] [{ThunderMasterDetector.AllowOption}]");
             return 0;
         }
 
@@ -69,7 +86,21 @@ internal static class CliService
             return 64;
         }
 
-        return RunCurve(flags.ConfigPath);
+        if (flags.HoldId is not null)
+        {
+            Console.Error.WriteLine("Unrecognized argument '--hold'.");
+            return 64;
+        }
+
+        if (flags.ConfigPath is not null && !File.Exists(flags.ConfigPath))
+        {
+            Console.Error.WriteLine($"Service config '{flags.ConfigPath}' was not found.");
+            return 64;
+        }
+
+        ServiceConfig config = ServiceConfig.Load(flags.ConfigPath ?? OtcPaths.ConfigPath);
+        bool allowThunderMaster = flags.AllowThunderMaster || config.AllowThunderMaster;
+        return Program.WithFanWriter(allowThunderMaster, () => RunCurve(config, allowThunderMaster));
     }
 
     [SupportedOSPlatform("windows5.1.2600")]
@@ -81,7 +112,7 @@ internal static class CliService
     }
 
     [SupportedOSPlatform("windows5.1.2600")]
-    private static int RunService(string? configPath)
+    private static int RunService(string? configPath, bool allowThunderMaster)
     {
         if (configPath is not null && !File.Exists(configPath))
         {
@@ -89,19 +120,12 @@ internal static class CliService
             return 64;
         }
 
-        WindowsServiceHost.Run(configPath);
+        WindowsServiceHost.Run(configPath, allowThunderMaster);
         return 0;
     }
 
-    private static int RunCurve(string? configPath)
+    private static int RunCurve(ServiceConfig config, bool allowThunderMaster)
     {
-        if (configPath is not null && !File.Exists(configPath))
-        {
-            Console.Error.WriteLine($"Service config '{configPath}' was not found.");
-            return 64;
-        }
-
-        ServiceConfig config = ServiceConfig.Load(configPath ?? OtcPaths.ConfigPath);
         using CancellationTokenSource cancel = new();
         using ManualResetEventSlim restored = new(false);
         Console.CancelKeyPress += (_, eventArgs) =>
@@ -117,7 +141,10 @@ internal static class CliService
         Console.Error.WriteLine("Fan curve active. Ctrl+C restores the previous fan policy.");
         try
         {
-            FanControlRunner runner = new(() => new NvFanController(), Console.Error.WriteLine);
+            FanControlRunner runner = new(
+                () => new NvFanController(),
+                Console.Error.WriteLine,
+                beforeSession: () => ThunderMasterDetector.EnsureNotRunning(allowThunderMaster));
             runner.Run(config, cancel.Token);
             return 0;
         }
@@ -150,12 +177,12 @@ internal static class CliService
         Console.WriteLine(
             """
             Usage:
-              otc service install [--config <path.json>] [--no-start] [--reset-config]
+              otc service install [--config <path.json>] [--no-start] [--reset-config] [--allow-thundermaster]
               otc service uninstall [--purge]
-              otc service start
+              otc service start [--allow-thundermaster]
               otc service stop
               otc service status [--json]
-              otc service run [--config <path.json>]
+              otc service run [--config <path.json>] [--allow-thundermaster]
             """);
     }
 
@@ -174,6 +201,9 @@ internal static class CliService
                 case "--no-start":
                     flags.NoStart = true;
                     break;
+                case "--hold" when haveNext:
+                    flags.HoldId = args[++i];
+                    break;
                 case "--reset-config":
                     flags.ResetConfig = true;
                     break;
@@ -182,6 +212,9 @@ internal static class CliService
                     break;
                 case "--json":
                     flags.Json = true;
+                    break;
+                case ThunderMasterDetector.AllowOption:
+                    flags.AllowThunderMaster = true;
                     break;
                 case "-h" or "--help":
                     flags.Help = true;
@@ -199,6 +232,8 @@ internal static class CliService
     {
         public string? ConfigPath { get; set; }
 
+        public string? HoldId { get; set; }
+
         public bool NoStart { get; set; }
 
         public bool ResetConfig { get; set; }
@@ -206,6 +241,8 @@ internal static class CliService
         public bool Purge { get; set; }
 
         public bool Json { get; set; }
+
+        public bool AllowThunderMaster { get; set; }
 
         public bool Help { get; set; }
 
