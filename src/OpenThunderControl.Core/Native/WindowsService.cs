@@ -314,10 +314,44 @@ public static partial class WindowsServiceManager
             }
         }
 
+        WriteFailureActions(service, restart: true);
+
+        ServiceFailureActionsFlag failureFlag = new() { fFailureActionsOnNonCrashFailures = 1 };
+        if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+    }
+
+    internal static void SetFailureRecoveryEnabled(bool enabled)
+    {
+        RequireWindows();
+        unsafe
+        {
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(manager, ServiceChangeConfig, missingOk: false);
+            WriteFailureActions(service, enabled);
+        }
+    }
+
+    private static unsafe void WriteFailureActions(CloseServiceHandleSafeHandle service, bool restart)
+    {
         SC_ACTION* actions = stackalloc SC_ACTION[3];
-        actions[0] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 5000 };
-        actions[1] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 15000 };
-        actions[2] = new SC_ACTION { Type = SC_ACTION_TYPE.SC_ACTION_RESTART, Delay = 30000 };
+        actions[0] = new SC_ACTION
+        {
+            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
+            Delay = restart ? 5000u : 0u
+        };
+        actions[1] = new SC_ACTION
+        {
+            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
+            Delay = restart ? 15000u : 0u
+        };
+        actions[2] = new SC_ACTION
+        {
+            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
+            Delay = restart ? 30000u : 0u
+        };
         SERVICE_FAILURE_ACTIONSW failure = new()
         {
             dwResetPeriod = 24 * 60 * 60,
@@ -325,12 +359,6 @@ public static partial class WindowsServiceManager
             lpsaActions = actions
         };
         if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
-        {
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        }
-
-        ServiceFailureActionsFlag failureFlag = new() { fFailureActionsOnNonCrashFailures = 1 };
-        if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag))
         {
             throw new Win32Exception(Marshal.GetLastPInvokeError());
         }
@@ -1201,10 +1229,22 @@ public static class WindowsServiceHost
         {
         }
 
+        try
+        {
+            // A previous ThunderMaster refusal cleared these actions. Put them back
+            // before this launch can fail for any other reason.
+            WindowsServiceManager.SetFailureRecoveryEnabled(enabled: true);
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException)
+        {
+            LogServiceFailure(ex);
+        }
+
         SetState(StartPending, 0, 3000);
         s_cancel = new CancellationTokenSource();
         uint exitCode = 0;
         bool markerConfirmed = true;
+        bool admissionRefused = false;
         Thread worker = new(() =>
         {
             try
@@ -1282,6 +1322,12 @@ public static class WindowsServiceHost
                 exitCode = 1;
                 LogServiceFailure(ex);
             }
+            catch (Exception ex) when (ThunderMasterDetector.IsAdmissionRefusal(ex))
+            {
+                exitCode = 2;
+                admissionRefused = true;
+                LogServiceFailure(ex);
+            }
             catch (Exception ex)
             {
                 exitCode = 2;
@@ -1305,6 +1351,20 @@ public static class WindowsServiceHost
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+        }
+
+        if (admissionRefused)
+        {
+            // The nonzero code stays, so a later stop still sees the restore obligation.
+            // Clearing the restart actions keeps this intentional refusal from launching again.
+            try
+            {
+                WindowsServiceManager.SetFailureRecoveryEnabled(enabled: false);
+            }
+            catch (Exception ex) when (ex is Win32Exception or NvApiException)
+            {
+                LogServiceFailure(ex);
+            }
         }
 
         SetState(Stopped, 0, 0, reported);

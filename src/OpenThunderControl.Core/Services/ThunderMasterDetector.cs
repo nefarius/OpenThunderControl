@@ -13,6 +13,14 @@ namespace OpenThunderControl.Services;
 
 public readonly record struct ThunderMasterProcess(uint ProcessId, string ProcessName, string? ExecutablePath);
 
+internal sealed class ThunderMasterRunningException : NvApiException
+{
+    public ThunderMasterRunningException(string message)
+        : base(message)
+    {
+    }
+}
+
 internal readonly record struct ImageVolume(uint DriveType, string DevicePath);
 
 internal readonly record struct ThunderMasterFileInfo(
@@ -65,7 +73,12 @@ public static partial class ThunderMasterDetector
             return;
         }
 
-        throw new NvApiException(BlockMessage(running.Value, forService));
+        throw new ThunderMasterRunningException(BlockMessage(running.Value, forService));
+    }
+
+    internal static bool IsAdmissionRefusal(Exception exception)
+    {
+        return exception is ThunderMasterRunningException;
     }
 
     internal static bool IsThunderMasterProcess(string processName, ThunderMasterFileInfo? fileInfo)

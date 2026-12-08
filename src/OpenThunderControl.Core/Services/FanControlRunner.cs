@@ -48,7 +48,8 @@ public sealed class FanControlRunner
             {
                 throw;
             }
-            catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException)
+            catch (Exception ex) when (ex is NvApiException or PlatformNotSupportedException
+                && ex is not ThunderMasterRunningException)
             {
                 if (DateTimeOffset.UtcNow >= deadline)
                 {

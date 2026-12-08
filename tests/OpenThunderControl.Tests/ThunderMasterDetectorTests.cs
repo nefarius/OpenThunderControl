@@ -27,23 +27,26 @@ public sealed class ThunderMasterDetectorTests
     [Fact]
     public void ARunningProcessBlocksCliWriters()
     {
-        NvApiException ex = Assert.Throws<NvApiException>(() =>
+        ThunderMasterRunningException ex = Assert.Throws<ThunderMasterRunningException>(() =>
             ThunderMasterDetector.EnsureNotRunning(allowThunderMaster: false, detect: () => Sample()));
         Assert.Contains("ThPanel.exe", ex.Message, StringComparison.Ordinal);
         Assert.Contains("7728", ex.Message, StringComparison.Ordinal);
         Assert.Contains(ThunderMasterDetector.AllowOption, ex.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("allowThunderMaster", ex.Message, StringComparison.Ordinal);
+        Assert.True(ThunderMasterDetector.IsAdmissionRefusal(ex));
     }
 
     [Fact]
     public void ARunningProcessBlocksTheServiceWithTheConfigOptOut()
     {
-        NvApiException ex = Assert.Throws<NvApiException>(() =>
+        ThunderMasterRunningException ex = Assert.Throws<ThunderMasterRunningException>(() =>
             ThunderMasterDetector.EnsureNotRunning(allowThunderMaster: false, detect: () => Sample(), forService: true));
         Assert.Contains("ThPanel.exe", ex.Message, StringComparison.Ordinal);
         Assert.Contains("7728", ex.Message, StringComparison.Ordinal);
         Assert.Contains("allowThunderMaster", ex.Message, StringComparison.Ordinal);
         Assert.Contains(ThunderMasterDetector.AllowOption, ex.Message, StringComparison.Ordinal);
+        Assert.True(ThunderMasterDetector.IsAdmissionRefusal(ex));
+        Assert.False(ThunderMasterDetector.IsAdmissionRefusal(new NvApiException("NVAPI is not ready.")));
     }
 
     [Fact]

@@ -64,6 +64,16 @@ public sealed class FanControlRunnerTests
             refused.Run(ServiceConfig.Default() with { StartupRetrySeconds = 30 }, CancellationToken.None));
         Assert.Contains("ThunderMaster", ex.Message, StringComparison.Ordinal);
         Assert.False(opened);
+
+        int attempts = 0;
+        FanControlRunner insideStartup = new(() =>
+        {
+            attempts++;
+            throw new ThunderMasterRunningException("ThunderMaster is running.");
+        });
+        Assert.Throws<ThunderMasterRunningException>(() =>
+            insideStartup.Run(ServiceConfig.Default() with { StartupRetrySeconds = 30 }, CancellationToken.None));
+        Assert.Equal(1, attempts);
     }
 
     [Fact]
