@@ -103,6 +103,8 @@ public static partial class WindowsServiceManager
         RequireElevated();
         WithServiceControl(() =>
         {
+            bool registrationMissing = false;
+            bool keepUnverified = false;
             unsafe
             {
                 using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerAllAccess);
@@ -136,6 +138,7 @@ public static partial class WindowsServiceManager
                 }
                 else
                 {
+                    registrationMissing = true;
                     MarkerStatus pending = FanRestorePending.Read().Status;
                     if (pending != MarkerStatus.Absent)
                     {
@@ -146,7 +149,7 @@ public static partial class WindowsServiceManager
                     else
                     {
                         // No worker exit code was observed. Continue uninstall and leave
-                        // fan-restore.unverified in place.
+                        // fan-restore.unverified in place. Purge must not delete that file.
                         try
                         {
                             FanRestorePending.RequireReadableMarkerlessRecords();
@@ -158,14 +161,19 @@ public static partial class WindowsServiceManager
                                     ? "Fan restoration could not be verified because the confirmation record could not be read."
                                     : "Fan restoration could not be verified because the unverified-restore record could not be read.");
                         }
+
+                        keepUnverified = FanRestorePending.PurgeKeepsMarkerlessUnverified(
+                            registrationMissing,
+                            pending,
+                            FanRestorePending.ReadUnverified());
                     }
                 }
             }
 
             RemoveInstalledBinary();
-            if (purge && Directory.Exists(OtcPaths.DataDirectory))
+            if (purge)
             {
-                Directory.Delete(OtcPaths.DataDirectory, recursive: true);
+                FanRestorePending.DeleteDataDirectory(OtcPaths.DataDirectory, keepUnverified);
             }
         });
     }

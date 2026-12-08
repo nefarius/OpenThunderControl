@@ -259,6 +259,41 @@ public sealed class FanRestorePendingTests
     }
 
     [Fact]
+    public void PurgeKeepsAReadableMarkerlessUnverifiedFileWhenTheRegistrationIsGone()
+    {
+        Assert.True(FanRestorePending.PurgeKeepsMarkerlessUnverified(
+            registrationMissing: true,
+            MarkerStatus.Absent,
+            MarkerStatus.Present));
+        Assert.False(FanRestorePending.PurgeKeepsMarkerlessUnverified(
+            registrationMissing: false,
+            MarkerStatus.Absent,
+            MarkerStatus.Present));
+        Assert.False(FanRestorePending.PurgeKeepsMarkerlessUnverified(
+            registrationMissing: true,
+            MarkerStatus.Present,
+            MarkerStatus.Present));
+        Assert.False(FanRestorePending.PurgeKeepsMarkerlessUnverified(
+            registrationMissing: true,
+            MarkerStatus.Absent,
+            MarkerStatus.Absent));
+
+        using TempDir dir = new();
+        File.WriteAllText(Path.Combine(dir.Path, "config.json"), "{}");
+        File.WriteAllText(Path.Combine(dir.Path, "fan-restore.unverified"), "unverified" + Environment.NewLine);
+        Directory.CreateDirectory(Path.Combine(dir.Path, "nested"));
+
+        FanRestorePending.DeleteDataDirectory(dir.Path, keepUnverifiedRecord: true);
+
+        Assert.True(File.Exists(Path.Combine(dir.Path, "fan-restore.unverified")));
+        Assert.False(File.Exists(Path.Combine(dir.Path, "config.json")));
+        Assert.False(Directory.Exists(Path.Combine(dir.Path, "nested")));
+
+        FanRestorePending.DeleteDataDirectory(dir.Path, keepUnverifiedRecord: false);
+        Assert.False(Directory.Exists(dir.Path));
+    }
+
+    [Fact]
     public void ConfirmationFollowsPciIdentityWhenEnumerationOrderChanges()
     {
         PendingTarget captured = new(0, null, PciA);

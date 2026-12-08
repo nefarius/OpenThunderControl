@@ -71,6 +71,47 @@ internal static class FanRestorePending
         return true;
     }
 
+    internal static bool PurgeKeepsMarkerlessUnverified(
+        bool registrationMissing,
+        MarkerStatus pending,
+        MarkerStatus unverified)
+    {
+        return registrationMissing
+            && pending == MarkerStatus.Absent
+            && unverified == MarkerStatus.Present;
+    }
+
+    internal static void DeleteDataDirectory(string directory, bool keepUnverifiedRecord)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        if (!keepUnverifiedRecord)
+        {
+            Directory.Delete(directory, recursive: true);
+            return;
+        }
+
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory).ToArray())
+        {
+            if (string.Equals(Path.GetFileName(entry), "fan-restore.unverified", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (Directory.Exists(entry))
+            {
+                Directory.Delete(entry, recursive: true);
+            }
+            else
+            {
+                File.Delete(entry);
+            }
+        }
+    }
+
     internal static void RequireReadableMarkerlessRecords()
     {
         RequireReadableMarkerlessRecords(MarkerPath);
