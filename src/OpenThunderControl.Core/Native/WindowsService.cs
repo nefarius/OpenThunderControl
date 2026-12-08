@@ -34,7 +34,7 @@ public static partial class WindowsServiceManager
     private const uint ServiceNoChange = 0xFFFFFFFFu;
     private const int RecoveryQuietSeconds = 30;
     private const string UnconfirmedAutomaticControl =
-        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry. If ThunderMaster is running, stop it or pass --allow-thundermaster; that does not bypass the fan-writer lock.";
+        "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry. If ThunderMaster is running, stop it before running 'otc auto', or run 'otc auto --allow-thundermaster'; the flag does not bypass the fan-writer lock.";
 
     private const int ErrorInsufficientBuffer = 122;
     private const int MaxFailureQueryBytes = 64 * 1024;
@@ -350,7 +350,7 @@ public static partial class WindowsServiceManager
         return false;
     }
 
-    internal static FailureActionSnapshot? TryHoldFailureRecovery()
+    internal static string? TryHoldFailureRecovery()
     {
         RequireWindows();
         unsafe
@@ -363,7 +363,8 @@ public static partial class WindowsServiceManager
                 return null;
             }
 
-            WriteFailureSnapshot(snapshot);
+            string holdId = Guid.NewGuid().ToString("N");
+            WriteFailureSnapshot(snapshot, holdId);
             using CloseServiceHandleSafeHandle service = Open(manager, FailureRecoveryAccess(writingRestart: false), missingOk: false);
             try
             {
@@ -375,7 +376,7 @@ public static partial class WindowsServiceManager
                 throw;
             }
 
-            return snapshot;
+            return holdId;
         }
     }
 
@@ -393,7 +394,7 @@ public static partial class WindowsServiceManager
         }
     }
 
-    internal static void RestoreHeldFailureRecovery()
+    internal static void RestoreHeldFailureRecovery(string? expectedHoldId = null)
     {
         string path = OtcPaths.FailureActionSnapshotPath;
         if (!File.Exists(path))
@@ -408,7 +409,14 @@ public static partial class WindowsServiceManager
                 "The saved service recovery actions are not limited to SYSTEM and Administrators.");
         }
 
-        FailureActionSnapshot snapshot = ParseFailureActions(File.ReadAllText(path));
+        string text = File.ReadAllText(path);
+        if (expectedHoldId is not null && !string.Equals(ParseHoldId(text), expectedHoldId, StringComparison.Ordinal))
+        {
+            // A newer refusal replaced this hold. Its own release process applies it after that stop.
+            return;
+        }
+
+        FailureActionSnapshot snapshot = ParseFailureActions(text);
         if (!HeldRecoveryStillMatches(snapshot, ReadCurrentFailureActions()))
         {
             TryDeleteFailureSnapshot();
@@ -424,29 +432,54 @@ public static partial class WindowsServiceManager
         return FailureActionsEqual(Suppressed(saved), live);
     }
 
-    public static void ReleaseHeldFailureRecovery()
+    public static void ReleaseHeldFailureRecovery(string? holdId)
     {
         RequireWindows();
+        RollingFileLogger logger = new(OtcPaths.LogPath);
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(30);
-        while (DateTimeOffset.UtcNow < deadline)
+        try
         {
-            string? state = TryReadStateName();
-            if (state == "stopped")
+            while (DateTimeOffset.UtcNow < deadline)
             {
-                RestoreHeldFailureRecovery();
-                return;
-            }
+                // A null state is a failed status query: retry until the deadline. A missing
+                // registration will not come back, so stop and release the installed image.
+                string? state = TryReadStateName();
+                if (state == MissingState)
+                {
+                    LogRelease(logger, "The held recovery actions were not restored because the service is no longer registered.");
+                    return;
+                }
 
-            if (state is null)
-            {
-                return;
-            }
+                if (state == "stopped")
+                {
+                    RestoreHeldFailureRecovery(holdId);
+                    return;
+                }
 
-            Thread.Sleep(200);
+                Thread.Sleep(200);
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException or FormatException)
+        {
+            LogRelease(logger, $"The held recovery actions could not be restored ({ex.Message}).");
+            throw;
+        }
+
+        LogRelease(logger, "The held recovery actions were not restored because the service did not report stopped within 30 seconds.");
+    }
+
+    private static void LogRelease(RollingFileLogger logger, string message)
+    {
+        try
+        {
+            logger.Write(message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
-    internal static void StartRecoveryRelease()
+    internal static void StartRecoveryRelease(string holdId)
     {
         string? executable = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(executable))
@@ -462,15 +495,33 @@ public static partial class WindowsServiceManager
         };
         start.ArgumentList.Add("service");
         start.ArgumentList.Add("release-recovery");
+        start.ArgumentList.Add("--hold");
+        start.ArgumentList.Add(holdId);
         using Process process = Process.Start(start)
             ?? throw new Win32Exception(Marshal.GetLastPInvokeError());
     }
 
-    internal static string FormatFailureActions(FailureActionSnapshot snapshot)
+    internal static string? ParseHoldId(string text)
+    {
+        string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Length < 5
+            || !int.TryParse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+            || count is < 0 or > MaxFailureActions
+            || lines.Length <= 5 + count)
+        {
+            return null;
+        }
+
+        string id = lines[5 + count].Trim();
+        return id.Length == 0 ? null : id;
+    }
+
+    internal static string FormatFailureActions(FailureActionSnapshot snapshot, string? holdId = null)
     {
         if (snapshot.Actions.Length > MaxFailureActions)
         {
-            throw new InvalidOperationException("A service recovery policy cannot contain more than 16 actions.");
+            throw new InvalidOperationException(
+                $"A service recovery policy cannot contain more than {MaxFailureActions} actions.");
         }
 
         StringBuilder text = new();
@@ -493,6 +544,12 @@ public static partial class WindowsServiceManager
             text.Append(action.Type.ToString(CultureInfo.InvariantCulture));
             text.Append(' ');
             text.Append(action.Delay.ToString(CultureInfo.InvariantCulture));
+            text.Append('\n');
+        }
+
+        if (holdId is not null)
+        {
+            text.Append(holdId);
             text.Append('\n');
         }
 
@@ -533,13 +590,13 @@ public static partial class WindowsServiceManager
         return new FailureActionSnapshot(resetPeriod, DecodeFailureText(lines[2]), DecodeFailureText(lines[3]), actions);
     }
 
-    private static void WriteFailureSnapshot(FailureActionSnapshot snapshot)
+    private static void WriteFailureSnapshot(FailureActionSnapshot snapshot, string holdId)
     {
         Directory.CreateDirectory(OtcPaths.DataDirectory);
         GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
         string path = OtcPaths.FailureActionSnapshotPath;
         string temporary = path + ".tmp";
-        File.WriteAllText(temporary, FormatFailureActions(snapshot), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.WriteAllText(temporary, FormatFailureActions(snapshot, holdId), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         GrantAdministratorsAndSystem(temporary, directory: false);
         File.Move(temporary, path, overwrite: true);
         GrantAdministratorsAndSystem(path, directory: false);
@@ -591,7 +648,9 @@ public static partial class WindowsServiceManager
             actions[i] = new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_NONE, 0);
         }
 
-        return snapshot with { RebootMessage = null, Command = null, Actions = actions };
+        // A null string pointer tells the SCM to leave the stored string unchanged, so the
+        // suppressed policy keeps the command and reboot message it already has.
+        return snapshot with { Actions = actions };
     }
 
     private static FailureActionSnapshot ReadCurrentFailureActions()
@@ -627,7 +686,7 @@ public static partial class WindowsServiceManager
 
     private static unsafe FailureActionSnapshot ReadFailureActions(CloseServiceHandleSafeHandle service)
     {
-        if (!QueryFailureActions(service, Span<byte>.Empty, out uint needed)
+        if (!QueryFailureActionSize(service, out uint needed)
             && Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
         {
             throw new Win32Exception(Marshal.GetLastPInvokeError());
@@ -639,13 +698,20 @@ public static partial class WindowsServiceManager
         }
 
         byte[] buffer = new byte[needed];
-        if (!QueryFailureActions(service, buffer, out _))
-        {
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        }
-
+        // The returned structure holds pointers into this buffer, so the buffer stays
+        // pinned from the query through decoding.
         fixed (byte* data = buffer)
         {
+            if (!PInvoke.QueryServiceConfig2W(
+                    service,
+                    SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS,
+                    data,
+                    needed,
+                    out _))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+
             SERVICE_FAILURE_ACTIONSW* failure = (SERVICE_FAILURE_ACTIONSW*)data;
             byte* end = data + needed;
             if (failure->cActions > MaxFailureActions)
@@ -683,17 +749,14 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static unsafe bool QueryFailureActions(CloseServiceHandleSafeHandle service, Span<byte> buffer, out uint needed)
+    private static unsafe bool QueryFailureActionSize(CloseServiceHandleSafeHandle service, out uint needed)
     {
-        fixed (byte* data = buffer)
-        {
-            return PInvoke.QueryServiceConfig2W(
-                service,
-                SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS,
-                data,
-                (uint)buffer.Length,
-                out needed);
-        }
+        return PInvoke.QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS,
+            null,
+            0,
+            out needed);
     }
 
     private static unsafe string? ReadBufferString(byte* start, byte* end, PWSTR value)
@@ -951,7 +1014,7 @@ public static partial class WindowsServiceManager
                 using CloseServiceHandleSafeHandle service = Open(manager, ServiceQueryStatus, missingOk: true);
                 if (service.IsInvalid)
                 {
-                    return null;
+                    return MissingState;
                 }
 
                 return ReadState(service);
@@ -962,6 +1025,8 @@ public static partial class WindowsServiceManager
             return null;
         }
     }
+
+    private const string MissingState = "missing";
 
     private static unsafe string ReadState(CloseServiceHandleSafeHandle service)
     {
@@ -1779,7 +1844,7 @@ public static class WindowsServiceHost
         {
         }
 
-        WindowsServiceManager.FailureActionSnapshot? heldRecovery = null;
+        string? heldRecovery = null;
         if (admissionRefused)
         {
             // The nonzero code stays, so a later stop still sees the restore obligation.
@@ -1798,7 +1863,7 @@ public static class WindowsServiceHost
         {
             try
             {
-                WindowsServiceManager.StartRecoveryRelease();
+                WindowsServiceManager.StartRecoveryRelease(heldRecovery);
             }
             catch (Exception ex)
             {

@@ -60,6 +60,38 @@ public sealed class FailureRecoveryTests
     }
 
     [Fact]
+    public void ASuppressedPolicyKeepsTheCommandAndRebootMessageTheSchedulerRetains()
+    {
+        WindowsServiceManager.FailureActionSnapshot saved = new(
+            86400,
+            "reboot now",
+            "otc.exe --restore",
+            [new WindowsServiceManager.FailureAction(1, 5000)]);
+        WindowsServiceManager.FailureActionSnapshot live = saved with
+        {
+            Actions = [new WindowsServiceManager.FailureAction(0, 0)]
+        };
+        Assert.True(WindowsServiceManager.HeldRecoveryStillMatches(saved, live));
+        Assert.False(WindowsServiceManager.HeldRecoveryStillMatches(saved, live with { Command = null }));
+    }
+
+    [Fact]
+    public void AHoldIdTravelsWithTheSnapshotAndTellsTwoRefusalsApart()
+    {
+        WindowsServiceManager.FailureActionSnapshot snapshot = new(
+            86400,
+            null,
+            null,
+            [new WindowsServiceManager.FailureAction(1, 5000)]);
+        string first = WindowsServiceManager.FormatFailureActions(snapshot, "aaaa");
+        string second = WindowsServiceManager.FormatFailureActions(snapshot, "bbbb");
+        Assert.Equal("aaaa", WindowsServiceManager.ParseHoldId(first));
+        Assert.Equal("bbbb", WindowsServiceManager.ParseHoldId(second));
+        Assert.Null(WindowsServiceManager.ParseHoldId(WindowsServiceManager.FormatFailureActions(snapshot)));
+        Assert.Equal(snapshot.Actions, WindowsServiceManager.ParseFailureActions(first).Actions);
+    }
+
+    [Fact]
     public void AHeldRecoveryIsAppliedOnlyWhileTheLivePolicyIsStillCleared()
     {
         WindowsServiceManager.FailureActionSnapshot saved = new(

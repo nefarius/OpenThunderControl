@@ -30,6 +30,12 @@ internal static class CliService
             return 64;
         }
 
+        if (flags.HoldId is not null && command != "release-recovery")
+        {
+            Console.Error.WriteLine("Unrecognized argument '--hold'.");
+            return 64;
+        }
+
         if (flags.AllowThunderMaster && command is "status" or "stop" or "uninstall")
         {
             Console.Error.WriteLine($"Unrecognized argument '{ThunderMasterDetector.AllowOption}'.");
@@ -60,7 +66,7 @@ internal static class CliService
             "stop" => Invoke(WindowsServiceManager.Stop),
             "status" => Status(flags.Json),
             "run" => RunService(flags.ConfigPath, flags.AllowThunderMaster),
-            "release-recovery" => Invoke(WindowsServiceManager.ReleaseHeldFailureRecovery),
+            "release-recovery" => Invoke(() => WindowsServiceManager.ReleaseHeldFailureRecovery(flags.HoldId)),
             _ => Unknown(command)
         };
     }
@@ -77,6 +83,12 @@ internal static class CliService
         if (flags.Error is string error)
         {
             Console.Error.WriteLine(error);
+            return 64;
+        }
+
+        if (flags.HoldId is not null)
+        {
+            Console.Error.WriteLine("Unrecognized argument '--hold'.");
             return 64;
         }
 
@@ -189,6 +201,9 @@ internal static class CliService
                 case "--no-start":
                     flags.NoStart = true;
                     break;
+                case "--hold" when haveNext:
+                    flags.HoldId = args[++i];
+                    break;
                 case "--reset-config":
                     flags.ResetConfig = true;
                     break;
@@ -216,6 +231,8 @@ internal static class CliService
     private sealed class ServiceFlags
     {
         public string? ConfigPath { get; set; }
+
+        public string? HoldId { get; set; }
 
         public bool NoStart { get; set; }
 

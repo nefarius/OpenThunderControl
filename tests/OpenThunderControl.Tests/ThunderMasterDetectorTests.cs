@@ -79,10 +79,9 @@ public sealed class ThunderMasterDetectorTests
     [Fact]
     public void DetectRunningIsEmptyOffWindows()
     {
-        ThunderMasterProcess? running = ThunderMasterDetector.DetectRunning();
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Null(running);
+            Assert.Null(ThunderMasterDetector.DetectRunning());
         }
     }
 
