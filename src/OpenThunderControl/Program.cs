@@ -576,6 +576,7 @@ internal static class Program
             Explicit curve flags keep the previous defaults (ramp 60-80 C, emergency 90 C) and still require --min.
             --hold / --duration best-effort restore the previous fan policy on timeout, Ctrl+C, or console close.
             set, auto, fan-stop, floor, curve, run, and the Windows service refuse to start while ThunderMaster (ThPanel.exe) is running unless --allow-thundermaster is set.
+            otc run and the Windows service also honor "allowThunderMaster": true in the service config.
             CLI writers refuse to start while another otc writer owns the fans. The Windows service waits for that lock. A Running service status does not mean the curve has been applied.
             """);
     }

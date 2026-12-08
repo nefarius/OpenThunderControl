@@ -202,6 +202,11 @@ public sealed class FanRestorePendingTests
         FanRestorePending.Mark(marker, 0, null);
         FanRestorePending.RetainUnverifiedIfMarkerless(marker);
         Assert.Equal(MarkerStatus.Absent, FanRestorePending.ReadUnverified(marker));
+
+        FanRestorePending.Clear(marker);
+        Directory.CreateDirectory(Path.Combine(dir.Path, "fan-restore.settled"));
+        FanRestorePending.RetainUnverifiedIfMarkerless(marker);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
     }
 
     [Fact]
@@ -281,11 +286,13 @@ public sealed class FanRestorePendingTests
         using TempDir dir = new();
         File.WriteAllText(Path.Combine(dir.Path, "config.json"), "{}");
         File.WriteAllText(Path.Combine(dir.Path, "fan-restore.unverified"), "unverified" + Environment.NewLine);
+        File.WriteAllText(Path.Combine(dir.Path, "fan-restore.settled"), "settled" + Environment.NewLine);
         Directory.CreateDirectory(Path.Combine(dir.Path, "nested"));
 
         FanRestorePending.DeleteDataDirectory(dir.Path, keepUnverifiedRecord: true);
 
         Assert.True(File.Exists(Path.Combine(dir.Path, "fan-restore.unverified")));
+        Assert.True(File.Exists(Path.Combine(dir.Path, "fan-restore.settled")));
         Assert.False(File.Exists(Path.Combine(dir.Path, "config.json")));
         Assert.False(Directory.Exists(Path.Combine(dir.Path, "nested")));
 

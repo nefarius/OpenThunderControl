@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -34,6 +36,7 @@ public static partial class WindowsServiceManager
     private const string UnconfirmedAutomaticControl =
         "The OpenThunderControl service stopped before automatic fan control was confirmed. Run 'otc auto' and retry. If ThunderMaster is running, stop it or pass --allow-thundermaster; that does not bypass the fan-writer lock.";
 
+    private const int ErrorInsufficientBuffer = 122;
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorServiceExists = 1073;
     private const int ErrorAccessDenied = 5;
@@ -83,16 +86,15 @@ public static partial class WindowsServiceManager
                 {
                     Configure(service);
                     SeedConfig(seedConfigPath, resetConfig);
+                    if (start)
+                    {
+                        Start(service, allowThunderMaster);
+                    }
                 }
                 catch
                 {
                     TryDelete(service);
                     throw;
-                }
-
-                if (start)
-                {
-                    Start(service, allowThunderMaster);
                 }
             }
         });
@@ -171,6 +173,7 @@ public static partial class WindowsServiceManager
             }
 
             RemoveInstalledBinary();
+            TryDeleteFailureSnapshot();
             if (purge)
             {
                 FanRestorePending.DeleteDataDirectory(OtcPaths.DataDirectory, keepUnverified);
@@ -314,7 +317,7 @@ public static partial class WindowsServiceManager
             }
         }
 
-        WriteFailureActions(service, restart: true);
+        WriteFailureActions(service, BuiltInRestartActions());
 
         ServiceFailureActionsFlag failureFlag = new() { fFailureActionsOnNonCrashFailures = 1 };
         if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag))
@@ -323,44 +326,306 @@ public static partial class WindowsServiceManager
         }
     }
 
-    internal static void SetFailureRecoveryEnabled(bool enabled)
+    internal readonly record struct FailureAction(uint Type, uint Delay);
+
+    internal sealed record FailureActionSnapshot(uint ResetPeriod, string? RebootMessage, string? Command, FailureAction[] Actions);
+
+    internal static uint FailureRecoveryAccess(bool writingRestart)
+    {
+        return writingRestart ? ServiceChangeConfig | ServiceStart : ServiceChangeConfig;
+    }
+
+    internal static bool FailureActionsLaunchAgain(ReadOnlySpan<FailureAction> actions)
+    {
+        foreach (FailureAction action in actions)
+        {
+            if (action.Type != (uint)SC_ACTION_TYPE.SC_ACTION_NONE)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static FailureActionSnapshot? TryHoldFailureRecovery()
     {
         RequireWindows();
         unsafe
         {
             using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
-            using CloseServiceHandleSafeHandle service = Open(manager, ServiceChangeConfig, missingOk: false);
-            WriteFailureActions(service, enabled);
+            using CloseServiceHandleSafeHandle query = Open(manager, ServiceQueryConfig, missingOk: false);
+            FailureActionSnapshot snapshot = ReadFailureActions(query);
+            if (!FailureActionsLaunchAgain(snapshot.Actions))
+            {
+                return null;
+            }
+
+            WriteFailureSnapshot(snapshot);
+            using CloseServiceHandleSafeHandle service = Open(manager, FailureRecoveryAccess(writingRestart: false), missingOk: false);
+            try
+            {
+                WriteFailureActions(service, Suppressed(snapshot));
+            }
+            catch
+            {
+                TryDeleteFailureSnapshot();
+                throw;
+            }
+
+            return snapshot;
         }
     }
 
-    private static unsafe void WriteFailureActions(CloseServiceHandleSafeHandle service, bool restart)
+    internal static void RestoreFailureRecovery(FailureActionSnapshot snapshot)
     {
-        SC_ACTION* actions = stackalloc SC_ACTION[3];
-        actions[0] = new SC_ACTION
+        RequireWindows();
+        unsafe
         {
-            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
-            Delay = restart ? 5000u : 0u
-        };
-        actions[1] = new SC_ACTION
+            using CloseServiceHandleSafeHandle manager = OpenManager(ScManagerConnect);
+            using CloseServiceHandleSafeHandle service = Open(
+                manager,
+                FailureRecoveryAccess(writingRestart: true),
+                missingOk: false);
+            WriteFailureActions(service, snapshot);
+        }
+    }
+
+    internal static void RestoreHeldFailureRecovery()
+    {
+        string path = OtcPaths.FailureActionSnapshotPath;
+        if (!File.Exists(path))
         {
-            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
-            Delay = restart ? 15000u : 0u
-        };
-        actions[2] = new SC_ACTION
+            return;
+        }
+
+        if (AllowsUntrustedWrite(path, directory: false)
+            || AllowsUntrustedWrite(OtcPaths.DataDirectory, directory: true))
         {
-            Type = restart ? SC_ACTION_TYPE.SC_ACTION_RESTART : SC_ACTION_TYPE.SC_ACTION_NONE,
-            Delay = restart ? 30000u : 0u
-        };
-        SERVICE_FAILURE_ACTIONSW failure = new()
+            throw new NvApiException(
+                "The saved service recovery actions are not limited to SYSTEM and Administrators.");
+        }
+
+        FailureActionSnapshot snapshot = ParseFailureActions(File.ReadAllText(path));
+        RestoreFailureRecovery(snapshot);
+        TryDeleteFailureSnapshot();
+    }
+
+    internal static string FormatFailureActions(FailureActionSnapshot snapshot)
+    {
+        if (snapshot.Actions.Length > 16)
         {
-            dwResetPeriod = 24 * 60 * 60,
-            cActions = 3,
-            lpsaActions = actions
-        };
-        if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
+            throw new InvalidOperationException("A service recovery policy cannot contain more than 16 actions.");
+        }
+
+        StringBuilder text = new();
+        text.Append("1\n");
+        text.Append(snapshot.ResetPeriod.ToString(CultureInfo.InvariantCulture));
+        text.Append('\n');
+        text.Append(EncodeFailureText(snapshot.RebootMessage));
+        text.Append('\n');
+        text.Append(EncodeFailureText(snapshot.Command));
+        text.Append('\n');
+        text.Append(snapshot.Actions.Length.ToString(CultureInfo.InvariantCulture));
+        text.Append('\n');
+        foreach (FailureAction action in snapshot.Actions)
+        {
+            if (action.Type > 3)
+            {
+                throw new InvalidOperationException("A service recovery action type is not recognized.");
+            }
+
+            text.Append(action.Type.ToString(CultureInfo.InvariantCulture));
+            text.Append(' ');
+            text.Append(action.Delay.ToString(CultureInfo.InvariantCulture));
+            text.Append('\n');
+        }
+
+        return text.ToString();
+    }
+
+    internal static FailureActionSnapshot ParseFailureActions(string text)
+    {
+        string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Length < 5 || lines[0] != "1")
+        {
+            throw new FormatException("The saved service recovery actions are not readable.");
+        }
+
+        if (!uint.TryParse(lines[1], NumberStyles.None, CultureInfo.InvariantCulture, out uint resetPeriod)
+            || !int.TryParse(lines[4], NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+            || count is < 0 or > 16
+            || lines.Length < 5 + count)
+        {
+            throw new FormatException("The saved service recovery actions are not readable.");
+        }
+
+        FailureAction[] actions = new FailureAction[count];
+        for (int i = 0; i < count; i++)
+        {
+            string[] parts = lines[5 + i].Split(' ', 2);
+            if (parts.Length != 2
+                || !uint.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out uint type)
+                || type > 3
+                || !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out uint delay))
+            {
+                throw new FormatException("The saved service recovery actions are not readable.");
+            }
+
+            actions[i] = new FailureAction(type, delay);
+        }
+
+        return new FailureActionSnapshot(resetPeriod, DecodeFailureText(lines[2]), DecodeFailureText(lines[3]), actions);
+    }
+
+    private static void WriteFailureSnapshot(FailureActionSnapshot snapshot)
+    {
+        Directory.CreateDirectory(OtcPaths.DataDirectory);
+        GrantAdministratorsAndSystem(OtcPaths.DataDirectory, directory: true);
+        string path = OtcPaths.FailureActionSnapshotPath;
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, FormatFailureActions(snapshot), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        GrantAdministratorsAndSystem(temporary, directory: false);
+        File.Move(temporary, path, overwrite: true);
+        GrantAdministratorsAndSystem(path, directory: false);
+    }
+
+    internal static void TryDeleteFailureSnapshot()
+    {
+        try
+        {
+            File.Delete(OtcPaths.FailureActionSnapshotPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string EncodeFailureText(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return "-";
+        }
+
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+    }
+
+    private static string? DecodeFailureText(string value)
+    {
+        if (value == "-")
+        {
+            return null;
+        }
+
+        try
+        {
+            return Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+        catch (FormatException ex)
+        {
+            throw new FormatException("The saved service recovery actions are not readable.", ex);
+        }
+    }
+
+    private static FailureActionSnapshot Suppressed(FailureActionSnapshot snapshot)
+    {
+        FailureAction[] actions = new FailureAction[snapshot.Actions.Length];
+        for (int i = 0; i < actions.Length; i++)
+        {
+            actions[i] = new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_NONE, 0);
+        }
+
+        return snapshot with { RebootMessage = null, Command = null, Actions = actions };
+    }
+
+    private static unsafe FailureActionSnapshot ReadFailureActions(CloseServiceHandleSafeHandle service)
+    {
+        if (!PInvoke.QueryServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, null, 0, out uint needed)
+            && Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
         {
             throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        if (needed < (uint)sizeof(SERVICE_FAILURE_ACTIONSW) || needed > 64 * 1024)
+        {
+            throw new Win32Exception(ErrorInsufficientBuffer);
+        }
+
+        byte* data = (byte*)NativeMemory.Alloc(needed);
+        try
+        {
+            if (!PInvoke.QueryServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, data, needed, out _))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+
+            SERVICE_FAILURE_ACTIONSW* failure = (SERVICE_FAILURE_ACTIONSW*)data;
+            if (failure->cActions > 16 || (failure->cActions > 0 && failure->lpsaActions is null))
+            {
+                throw new Win32Exception(ErrorInsufficientBuffer);
+            }
+
+            FailureAction[] actions = new FailureAction[failure->cActions];
+            for (uint i = 0; i < failure->cActions; i++)
+            {
+                SC_ACTION action = failure->lpsaActions[i];
+                actions[i] = new FailureAction((uint)action.Type, action.Delay);
+            }
+
+            return new FailureActionSnapshot(
+                failure->dwResetPeriod,
+                failure->lpRebootMsg.Value is null ? null : failure->lpRebootMsg.ToString(),
+                failure->lpCommand.Value is null ? null : failure->lpCommand.ToString(),
+                actions);
+        }
+        finally
+        {
+            NativeMemory.Free(data);
+        }
+    }
+
+    private static FailureActionSnapshot BuiltInRestartActions()
+    {
+        return new FailureActionSnapshot(
+            24 * 60 * 60,
+            null,
+            null,
+            [
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 5000),
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 15000),
+                new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_RESTART, 30000)
+            ]);
+    }
+
+    private static unsafe void WriteFailureActions(CloseServiceHandleSafeHandle service, FailureActionSnapshot snapshot)
+    {
+        int count = snapshot.Actions.Length;
+        SC_ACTION* actions = stackalloc SC_ACTION[count == 0 ? 1 : count];
+        for (int i = 0; i < count; i++)
+        {
+            actions[i] = new SC_ACTION
+            {
+                Type = (SC_ACTION_TYPE)snapshot.Actions[i].Type,
+                Delay = snapshot.Actions[i].Delay
+            };
+        }
+
+        fixed (char* reboot = snapshot.RebootMessage)
+        fixed (char* command = snapshot.Command)
+        {
+            SERVICE_FAILURE_ACTIONSW failure = new()
+            {
+                dwResetPeriod = snapshot.ResetPeriod,
+                lpRebootMsg = reboot is null ? default : new PWSTR(reboot),
+                lpCommand = command is null ? default : new PWSTR(command),
+                cActions = (uint)count,
+                lpsaActions = count == 0 ? null : actions
+            };
+            if (!PInvoke.ChangeServiceConfig2W(service, SERVICE_CONFIG.SERVICE_CONFIG_FAILURE_ACTIONS, &failure))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
         }
     }
 
@@ -1231,11 +1496,9 @@ public static class WindowsServiceHost
 
         try
         {
-            // A previous ThunderMaster refusal cleared these actions. Put them back
-            // before this launch can fail for any other reason.
-            WindowsServiceManager.SetFailureRecoveryEnabled(enabled: true);
+            WindowsServiceManager.RestoreHeldFailureRecovery();
         }
-        catch (Exception ex) when (ex is Win32Exception or NvApiException)
+        catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException or FormatException)
         {
             LogServiceFailure(ex);
         }
@@ -1353,21 +1616,34 @@ public static class WindowsServiceHost
         {
         }
 
+        WindowsServiceManager.FailureActionSnapshot? heldRecovery = null;
         if (admissionRefused)
         {
             // The nonzero code stays, so a later stop still sees the restore obligation.
-            // Clearing the restart actions keeps this intentional refusal from launching again.
+            // The previous actions are put back after the stop is published.
             try
             {
-                WindowsServiceManager.SetFailureRecoveryEnabled(enabled: false);
+                heldRecovery = WindowsServiceManager.TryHoldFailureRecovery();
             }
-            catch (Exception ex) when (ex is Win32Exception or NvApiException)
+            catch (Exception ex) when (ex is Win32Exception or NvApiException or IOException or UnauthorizedAccessException)
             {
                 LogServiceFailure(ex);
             }
         }
 
         SetState(Stopped, 0, 0, reported);
+        if (heldRecovery is not null)
+        {
+            try
+            {
+                WindowsServiceManager.RestoreFailureRecovery(heldRecovery);
+                WindowsServiceManager.TryDeleteFailureSnapshot();
+            }
+            catch (Exception ex) when (ex is Win32Exception or NvApiException)
+            {
+                LogServiceFailure(ex);
+            }
+        }
     }
 
     private static unsafe bool AllowsThunderMasterArgument(uint argc, PWSTR* argv)

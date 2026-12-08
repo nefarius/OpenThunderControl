@@ -86,9 +86,8 @@ internal static class CliService
         }
 
         ServiceConfig config = ServiceConfig.Load(flags.ConfigPath ?? OtcPaths.ConfigPath);
-        return Program.WithFanWriter(
-            flags.AllowThunderMaster || config.AllowThunderMaster,
-            () => RunCurve(config));
+        bool allowThunderMaster = flags.AllowThunderMaster || config.AllowThunderMaster;
+        return Program.WithFanWriter(allowThunderMaster, () => RunCurve(config, allowThunderMaster));
     }
 
     [SupportedOSPlatform("windows5.1.2600")]
@@ -112,7 +111,7 @@ internal static class CliService
         return 0;
     }
 
-    private static int RunCurve(ServiceConfig config)
+    private static int RunCurve(ServiceConfig config, bool allowThunderMaster)
     {
         using CancellationTokenSource cancel = new();
         using ManualResetEventSlim restored = new(false);
@@ -129,7 +128,10 @@ internal static class CliService
         Console.Error.WriteLine("Fan curve active. Ctrl+C restores the previous fan policy.");
         try
         {
-            FanControlRunner runner = new(() => new NvFanController(), Console.Error.WriteLine);
+            FanControlRunner runner = new(
+                () => new NvFanController(),
+                Console.Error.WriteLine,
+                beforeSession: () => ThunderMasterDetector.EnsureNotRunning(allowThunderMaster));
             runner.Run(config, cancel.Token);
             return 0;
         }

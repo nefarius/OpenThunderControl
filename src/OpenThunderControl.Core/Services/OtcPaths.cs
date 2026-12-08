@@ -13,4 +13,6 @@ public static class OtcPaths
     public static string ConfigPath => Path.Combine(DataDirectory, "config.json");
 
     public static string LogPath => Path.Combine(DataDirectory, "otc.log");
+
+    public static string FailureActionSnapshotPath => Path.Combine(DataDirectory, "failure-actions.snapshot");
 }

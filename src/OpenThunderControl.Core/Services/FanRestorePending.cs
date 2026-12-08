@@ -96,7 +96,9 @@ internal static class FanRestorePending
 
         foreach (string entry in Directory.EnumerateFileSystemEntries(directory).ToArray())
         {
-            if (string.Equals(Path.GetFileName(entry), "fan-restore.unverified", StringComparison.OrdinalIgnoreCase))
+            string name = Path.GetFileName(entry);
+            if (name.Equals("fan-restore.unverified", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("fan-restore.settled", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -262,7 +264,7 @@ internal static class FanRestorePending
 
     internal static void RetainUnverifiedIfMarkerless(string markerPath)
     {
-        if (Read(markerPath).Status != MarkerStatus.Absent || ReadSettled(markerPath) != MarkerStatus.Absent)
+        if (Read(markerPath).Status != MarkerStatus.Absent || ReadSettled(markerPath) == MarkerStatus.Present)
         {
             return;
         }
