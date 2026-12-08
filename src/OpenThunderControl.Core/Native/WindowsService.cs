@@ -136,7 +136,29 @@ public static partial class WindowsServiceManager
                 }
                 else
                 {
-                    EnsurePendingRestoreSettled();
+                    MarkerStatus pending = FanRestorePending.Read().Status;
+                    if (pending != MarkerStatus.Absent)
+                    {
+                        // A marker or an unreadable marker is still an observed obligation.
+                        // Exit code 1 keeps a missing registration from looking like success.
+                        EnsurePendingRestoreSettled(1);
+                    }
+                    else
+                    {
+                        // No worker exit code was observed. Continue uninstall and leave
+                        // fan-restore.unverified in place.
+                        try
+                        {
+                            FanRestorePending.RequireReadableMarkerlessRecords();
+                        }
+                        catch (IOException ex)
+                        {
+                            throw new NvApiException(
+                                ex.Message.Contains("confirmation", StringComparison.Ordinal)
+                                    ? "Fan restoration could not be verified because the confirmation record could not be read."
+                                    : "Fan restoration could not be verified because the unverified-restore record could not be read.");
+                        }
+                    }
                 }
             }
 
@@ -687,7 +709,7 @@ public static partial class WindowsServiceManager
         }
     }
 
-    private static void EnsurePendingRestoreSettled(uint win32ExitCode = 0)
+    private static void EnsurePendingRestoreSettled(uint win32ExitCode)
     {
         MarkerRead marker = FanRestorePending.Read();
         MarkerStatus retained = FanRestorePending.ReadUnverified();

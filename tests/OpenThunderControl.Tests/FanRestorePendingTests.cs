@@ -138,7 +138,9 @@ public sealed class FanRestorePendingTests
             RestoreSettlement.Clear,
             FanRestorePending.Classify(0, MarkerStatus.Absent, MarkerStatus.Absent, unverifiedRetained: true));
         Assert.Equal(1u, FanRestorePending.PublishedStopCode(2, MarkerStatus.Present));
+        Assert.Equal(1u, FanRestorePending.PublishedStopCode(2, MarkerStatus.Unknown));
         Assert.Equal(0u, FanRestorePending.PublishedStopCode(0, MarkerStatus.Present));
+        Assert.Equal(0u, FanRestorePending.PublishedStopCode(0, MarkerStatus.Unknown));
         Assert.Equal(2u, FanRestorePending.PublishedStopCode(2, MarkerStatus.Absent));
     }
 
@@ -239,6 +241,20 @@ public sealed class FanRestorePendingTests
 
         FanRestorePending.NoteReportedStop(marker, 1);
         Assert.False(FanRestorePending.RetireStaleUnverifiedOnCleanStop(marker, 1));
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+    }
+
+    [Fact]
+    public void AMissingRegistrationDoesNotRetireAMarkerlessUnverifiedRecord()
+    {
+        using TempDir dir = new();
+        string marker = Path.Combine(dir.Path, "fan-restore.pending");
+        FanRestorePending.NoteReportedStop(marker, 1);
+        FanRestorePending.RequireReadableMarkerlessRecords(marker);
+        Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
+
+        Directory.CreateDirectory(Path.Combine(dir.Path, "fan-restore.settled"));
+        Assert.Throws<IOException>(() => FanRestorePending.RequireReadableMarkerlessRecords(marker));
         Assert.Equal(MarkerStatus.Present, FanRestorePending.ReadUnverified(marker));
     }
 

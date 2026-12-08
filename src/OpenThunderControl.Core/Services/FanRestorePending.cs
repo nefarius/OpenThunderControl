@@ -44,7 +44,7 @@ internal static class FanRestorePending
 
     internal static uint PublishedStopCode(uint reportedExitCode, MarkerStatus unverifiedAfterStop)
     {
-        if (reportedExitCode != 0 && unverifiedAfterStop == MarkerStatus.Present)
+        if (reportedExitCode != 0 && unverifiedAfterStop != MarkerStatus.Absent)
         {
             return 1;
         }
@@ -69,6 +69,29 @@ internal static class FanRestorePending
 
         Clear(UnverifiedPath(markerPath));
         return true;
+    }
+
+    internal static void RequireReadableMarkerlessRecords()
+    {
+        RequireReadableMarkerlessRecords(MarkerPath);
+    }
+
+    internal static void RequireReadableMarkerlessRecords(string markerPath)
+    {
+        if (Read(markerPath).Status != MarkerStatus.Absent)
+        {
+            throw new InvalidOperationException("A pending marker is not a markerless restore record.");
+        }
+
+        if (ReadUnverified(markerPath) == MarkerStatus.Unknown)
+        {
+            throw new IOException("The unverified-restore record could not be read.");
+        }
+
+        if (ReadSettled(markerPath) == MarkerStatus.Unknown)
+        {
+            throw new IOException("The confirmation record could not be read.");
+        }
     }
 
     internal static bool SessionlessStopConfirmsRestore(
