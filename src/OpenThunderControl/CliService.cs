@@ -60,6 +60,7 @@ internal static class CliService
             "stop" => Invoke(WindowsServiceManager.Stop),
             "status" => Status(flags.Json),
             "run" => RunService(flags.ConfigPath, flags.AllowThunderMaster),
+            "release-recovery" => Invoke(WindowsServiceManager.ReleaseHeldFailureRecovery),
             _ => Unknown(command)
         };
     }

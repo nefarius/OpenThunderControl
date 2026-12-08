@@ -45,5 +45,35 @@ public sealed class FailureRecoveryTests
         Assert.Equal(snapshot.Command, parsed.Command);
         Assert.Equal(snapshot.Actions, parsed.Actions);
         Assert.Throws<FormatException>(() => WindowsServiceManager.ParseFailureActions("nope\n"));
+
+        WindowsServiceManager.FailureAction[] many = new WindowsServiceManager.FailureAction[17];
+        for (int i = 0; i < many.Length; i++)
+        {
+            many[i] = new WindowsServiceManager.FailureAction(1, (uint)(1000 * (i + 1)));
+        }
+
+        WindowsServiceManager.FailureActionSnapshot wide = snapshot with { Actions = many };
+        WindowsServiceManager.FailureActionSnapshot parsedWide = WindowsServiceManager.ParseFailureActions(
+            WindowsServiceManager.FormatFailureActions(wide));
+        Assert.Equal(17, parsedWide.Actions.Length);
+        Assert.Equal(wide.Actions, parsedWide.Actions);
+    }
+
+    [Fact]
+    public void AHeldRecoveryIsAppliedOnlyWhileTheLivePolicyIsStillCleared()
+    {
+        WindowsServiceManager.FailureActionSnapshot saved = new(
+            86400,
+            null,
+            null,
+            [new WindowsServiceManager.FailureAction(1, 5000), new WindowsServiceManager.FailureAction(1, 15000)]);
+        WindowsServiceManager.FailureActionSnapshot cleared = new(
+            86400,
+            null,
+            null,
+            [new WindowsServiceManager.FailureAction(0, 0), new WindowsServiceManager.FailureAction(0, 0)]);
+        Assert.True(WindowsServiceManager.HeldRecoveryStillMatches(saved, cleared));
+        Assert.False(WindowsServiceManager.HeldRecoveryStillMatches(saved, saved));
+        Assert.False(WindowsServiceManager.HeldRecoveryStillMatches(saved, cleared with { ResetPeriod = 1 }));
     }
 }
