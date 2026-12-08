@@ -341,7 +341,7 @@ public static partial class WindowsServiceManager
     {
         foreach (FailureAction action in actions)
         {
-            if (action.Type != (uint)SC_ACTION_TYPE.SC_ACTION_NONE)
+            if (action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_RESTART)
             {
                 return true;
             }
@@ -709,7 +709,11 @@ public static partial class WindowsServiceManager
         FailureAction[] actions = new FailureAction[snapshot.Actions.Length];
         for (int i = 0; i < actions.Length; i++)
         {
-            actions[i] = new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_NONE, 0);
+            // Only restarts are held. An operator's run-command or reboot action stays as configured.
+            FailureAction action = snapshot.Actions[i];
+            actions[i] = action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_RESTART
+                ? new FailureAction((uint)SC_ACTION_TYPE.SC_ACTION_NONE, 0)
+                : action;
         }
 
         // A null string pointer tells the SCM to leave the stored string unchanged, so the

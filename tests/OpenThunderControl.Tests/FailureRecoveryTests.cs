@@ -15,15 +15,20 @@ public sealed class FailureRecoveryTests
     }
 
     [Fact]
-    public void OnlyARealFailureActionNeedsToBeHeld()
+    public void OnlyARestartActionNeedsToBeHeld()
     {
         Assert.False(WindowsServiceManager.FailureActionsLaunchAgain([]));
         Assert.False(WindowsServiceManager.FailureActionsLaunchAgain([new WindowsServiceManager.FailureAction(0, 0)]));
         Assert.True(WindowsServiceManager.FailureActionsLaunchAgain([new WindowsServiceManager.FailureAction(1, 5000)]));
+        Assert.False(WindowsServiceManager.FailureActionsLaunchAgain(
+        [
+            new WindowsServiceManager.FailureAction(2, 0),
+            new WindowsServiceManager.FailureAction(3, 0)
+        ]));
         Assert.True(WindowsServiceManager.FailureActionsLaunchAgain(
         [
             new WindowsServiceManager.FailureAction(0, 0),
-            new WindowsServiceManager.FailureAction(2, 0)
+            new WindowsServiceManager.FailureAction(1, 0)
         ]));
     }
 
