@@ -352,13 +352,41 @@ public static partial class WindowsServiceManager
 
     private const string RecoveryGateName = @"Global\OpenThunderControl.RecoveryGate";
 
+    private static Mutex OpenRecoveryGate()
+    {
+        const MutexRights sharedRights = MutexRights.Synchronize | MutexRights.Modify;
+        MutexSecurity security = new();
+        foreach (WellKnownSidType principal in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+        {
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(principal, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        try
+        {
+            return MutexAcl.Create(false, RecoveryGateName, out _, security);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Create asks for full control; an existing gate may only grant the shared rights.
+            return MutexAcl.OpenExisting(RecoveryGateName, sharedRights);
+        }
+        catch (WaitHandleCannotBeOpenedException ex)
+        {
+            // Another kind of object owns the name. Report it as a recovery failure, not a crash.
+            throw new NvApiException("The service recovery gate name is held by a different kind of object.", ex);
+        }
+    }
+
     /// <summary>
     /// Serializes holding and restoring the recovery policy across the worker, the release
     /// helper, and later launches, so a stale helper cannot act on a newer hold's snapshot.
     /// </summary>
     private static T WithRecoveryGate<T>(Func<T> action)
     {
-        using Mutex gate = new(false, RecoveryGateName);
+        using Mutex gate = OpenRecoveryGate();
         bool held;
         try
         {
@@ -882,6 +910,15 @@ public static partial class WindowsServiceManager
             };
         }
 
+        bool needsShutdown = false;
+        foreach (FailureAction action in snapshot.Actions)
+        {
+            needsShutdown |= action.Type == (uint)SC_ACTION_TYPE.SC_ACTION_REBOOT;
+        }
+
+        // Writing a reboot action requires SeShutdownPrivilege. Enable it for the write and put
+        // the token back as it was.
+        using PrivilegeScope shutdown = needsShutdown ? PrivilegeScope.Enable("SeShutdownPrivilege") : default;
         fixed (SC_ACTION* actionPointer = actions)
         fixed (char* reboot = snapshot.RebootMessage)
         fixed (char* command = snapshot.Command)
@@ -952,6 +989,91 @@ public static partial class WindowsServiceManager
         public uint LuidLow;
         public int LuidHigh;
         public uint Attributes;
+    }
+
+    private readonly struct PrivilegeScope : IDisposable
+    {
+        private const uint TokenAdjustPrivileges = 0x20;
+        private const uint TokenQuery = 0x8;
+        private const uint PrivilegeEnabled = 0x2;
+        private const int ErrorNotAllAssigned = 1300;
+        private readonly nint token;
+        private readonly TokenPrivileges previous;
+        private readonly bool changed;
+
+        private PrivilegeScope(nint token, TokenPrivileges previous, bool changed)
+        {
+            this.token = token;
+            this.previous = previous;
+            this.changed = changed;
+        }
+
+        public static PrivilegeScope Enable(string name)
+        {
+            if (OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out nint token) == 0)
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            }
+
+            try
+            {
+                if (LookupPrivilegeValue(null, name, out long luid) == 0)
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
+                }
+
+                TokenPrivileges request = new()
+                {
+                    PrivilegeCount = 1,
+                    LuidLow = unchecked((uint)luid),
+                    LuidHigh = (int)(luid >> 32),
+                    Attributes = PrivilegeEnabled
+                };
+                TokenPrivileges before = default;
+                nint size = Marshal.AllocHGlobal(sizeof(uint));
+                nint beforeBuffer = Marshal.AllocHGlobal(Marshal.SizeOf<TokenPrivileges>());
+                try
+                {
+                    int ok = AdjustTokenPrivileges(token, 0, ref request, (uint)Marshal.SizeOf<TokenPrivileges>(), beforeBuffer, size);
+                    int error = Marshal.GetLastPInvokeError();
+                    if (ok == 0 || error == ErrorNotAllAssigned)
+                    {
+                        throw new Win32Exception(error == 0 ? ErrorNotAllAssigned : error);
+                    }
+
+                    before = Marshal.PtrToStructure<TokenPrivileges>(beforeBuffer);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(size);
+                    Marshal.FreeHGlobal(beforeBuffer);
+                }
+
+                // A zero count means the privilege was already enabled and nothing changed.
+                return new PrivilegeScope(token, before, before.PrivilegeCount != 0);
+            }
+            catch
+            {
+                _ = CloseHandle(token);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (token == 0)
+            {
+                return;
+            }
+
+            if (changed)
+            {
+                TokenPrivileges restore = previous;
+                _ = AdjustTokenPrivileges(token, 0, ref restore, 0, 0, 0);
+            }
+
+            _ = CloseHandle(token);
+        }
     }
 
     private static void EnableOwnershipPrivileges()

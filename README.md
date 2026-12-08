@@ -115,7 +115,7 @@ otc service uninstall
   sc.exe query OpenThunderControl
   ```
 
-  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. `otc auto` refuses while `ThPanel.exe` is running unless `--allow-thundermaster` is set. That option does not bypass the fan-writer lock, and recorded coolers still have to be automatic before the marker is removed. Delete the marker only after that command exits 0. If `otc auto` fails, leave the start type disabled and leave the marker in place.
+  Repeat the query until `STATE` is `STOPPED`. If it does not reach `STOPPED`, leave the start type disabled and leave the marker in place. Then run `otc auto`. `otc auto` refuses while `ThPanel.exe` is running unless `--allow-thundermaster` is set. That option does not bypass the fan-writer lock, and recorded coolers still have to be automatic before the marker is removed. `otc auto` restores only the GPUs it can enumerate and does not read the marker. Before deleting the marker, open `fan-restore.pending` and confirm that every GPU it names appears in `otc status` with all fans in automatic mode. If a named GPU is disconnected or not automatic, keep the marker and the disabled start type. Delete the marker only when `otc auto` exits 0 and that check passes. If `otc auto` fails, leave the start type disabled and leave the marker in place.
 
   Run this in an elevated Command Prompt (`cmd.exe`). PowerShell rejects `&&` in 5.1 and resolves `del` differently in 7:
 
